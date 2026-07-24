@@ -2,7 +2,7 @@ import type { App, TFile, TFolder } from "obsidian";
 import { getOptimalConcurrency, runPool } from "src/lib/concurrency";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
 import { isTFolder } from "src/lib/obsidian/typeguards";
-import type { BookMetadata, KoreaderHighlightImporterSettings } from "src/types";
+import type { BookMetadata, KoreaderHighlightImporterSettings, SettingsObserver } from "src/types";
 import type { FileSystemService } from "../FileSystemService";
 import type { NoteEditorService } from "../parsing/NoteEditorService";
 
@@ -37,13 +37,25 @@ export interface ScanResult<T> {
  * A streaming-first utility for scanning vault markdown files and extracting book metadata.
  * Consolidates the duplicated scanning logic from DuplicateFinder and IndexDatabase.
  */
-export class VaultBookScanner {
+export class VaultBookScanner implements SettingsObserver {
   constructor(
     private readonly app: App,
     private readonly fs: FileSystemService,
     private readonly noteEditor: NoteEditorService,
-    private readonly settings: KoreaderHighlightImporterSettings,
+    private settings: KoreaderHighlightImporterSettings,
   ) {}
+
+  /**
+   * Called by the DI container when settings are updated after initial construction.
+   * This ensures VaultBookScanner doesn't silently run with DEFAULT_SETTINGS
+   * when it was resolved during startup before real settings were loaded.
+   */
+  public onSettingsChanged(
+    newSettings: KoreaderHighlightImporterSettings,
+    _oldSettings?: KoreaderHighlightImporterSettings,
+  ): void {
+    this.settings = newSettings;
+  }
 
   /**
    * Core streaming method that yields { file, metadata } or ScanError as they are processed.
@@ -66,12 +78,15 @@ export class VaultBookScanner {
 
     const pool = runPool(
       fileStream,
-      async (file: TFile): Promise<ScanOk> => {
+      async (file: TFile): Promise<ScanOk | null> => {
         signal?.throwIfAborted();
 
         const metadata = await this.noteEditor.extractMetadata(file, signal);
         if (!metadata) {
-          throw new Error("No metadata extracted");
+          // Not a book note — skip silently instead of throwing.
+          // Previously this threw an Error, which caused every non-book .md
+          // file in the highlights folder to be logged as a scan failure.
+          return null;
         }
         return { file, metadata };
       },
@@ -84,8 +99,10 @@ export class VaultBookScanner {
       onProgress?.(processed);
 
       if (r.ok) {
-        // r.value is ScanOk
-        yield ok(r.value);
+        // r.value is ScanOk | null — skip nulls (non-book files)
+        if (r.value) {
+          yield ok(r.value);
+        }
       } else {
         const { item: file, error } = r.error;
         const scanError: ScanError = { file, error };

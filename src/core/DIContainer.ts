@@ -1,4 +1,5 @@
-import type { LoggingService } from "src/services/LoggingService";
+import type { Logger } from "src/lib/core/Logger";
+import { NoOpLogger } from "src/lib/core/Logger";
 import type { Disposable, KoreaderHighlightImporterSettings, SettingsObserver } from "src/types";
 import { SETTINGS_TOKEN } from "./tokens";
 
@@ -39,10 +40,10 @@ export class DIContainer {
     old: KoreaderHighlightImporterSettings;
   } | null = null;
 
-  private readonly log;
+  private readonly log: Logger;
 
-  constructor(private readonly loggingService: LoggingService) {
-    this.log = this.loggingService.scoped("DIContainer");
+  constructor(logger?: Logger) {
+    this.log = logger ?? NoOpLogger;
   }
 
   private getTokenName(token: Token<unknown>): string {

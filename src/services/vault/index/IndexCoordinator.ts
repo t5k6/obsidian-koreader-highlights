@@ -11,7 +11,6 @@ import type { CacheManager, IterableCache } from "src/lib/cache";
 
 import { isAbortError } from "src/lib/concurrency";
 import { isErr, wrapResult } from "src/lib/core/result";
-import type { IndexRepository } from "src/lib/database/indexRepository";
 import type { ImportSourceRow } from "src/lib/database/types";
 import type { AppResult } from "src/lib/errors/types";
 import { isMarkdownFile, isTFile, isTFolder } from "src/lib/obsidian/typeguards";
@@ -20,11 +19,11 @@ import type KoreaderImporterPlugin from "src/main";
 import type { FileSystemService } from "src/services/FileSystemService";
 import type { LoggingService } from "src/services/LoggingService";
 import type { NoteEditorService } from "src/services/parsing/NoteEditorService";
-
 import type { KoreaderHighlightImporterSettings, SettingsObserver } from "src/types";
 import type { NotePersistenceService } from "../NotePersistenceService";
 import type { VaultBookScanner } from "../VaultBookScanner";
 import type { IndexDatabase } from "./IndexDatabase";
+import type { IndexRepository } from "./IndexRepository";
 
 export class IndexCoordinator implements SettingsObserver {
   private readonly log;
@@ -74,6 +73,15 @@ export class IndexCoordinator implements SettingsObserver {
 
     this.rebuildController = controller;
 
+    // Register the promise and controller with IndexDatabase so that
+    // whenRebuildComplete() and cancelRebuild() actually work.
+    const rebuildPromise = this.runRebuild(signal);
+    this.indexDb.trackRebuild(rebuildPromise, controller);
+
+    return rebuildPromise;
+  }
+
+  private async runRebuild(signal: AbortSignal): Promise<void> {
     try {
       // Set initial status
       this.indexDb.setRebuildStatus({
@@ -175,6 +183,10 @@ export class IndexCoordinator implements SettingsObserver {
   public async handleRename(file: TAbstractFile, oldPath: string): Promise<void> {
     if (isTFolder(file)) {
       await this.indexRepo.handleRenameFolder(oldPath, file.path);
+      // Invalidate pathCache after folder rename — cached book keys still
+      // point to pre-rename paths, which would make duplicate detection
+      // miss existing notes under the renamed folder.
+      this.invalidateIndexCaches();
     } else if (isTFile(file)) {
       const key = await this.findKeyByVaultPath(oldPath);
       await this.indexRepo.handleRenameFile(oldPath, file.path);
@@ -188,10 +200,15 @@ export class IndexCoordinator implements SettingsObserver {
     if (isTFile(file)) {
       const pathToDelete = file.path;
 
-      // Check if this file is in the highlights folder and has a UID
+      // Check if this file is in the highlights folder and has a UID.
+      // Use segment-aware Pathing.isAncestor instead of startsWith to avoid
+      // false positives (e.g., "HighlightsBackup/" matching "Highlights/").
       if (
         this.settings.highlightsFolder &&
-        pathToDelete.startsWith(this.settings.highlightsFolder)
+        Pathing.isAncestor(
+          Pathing.toVaultPath(this.settings.highlightsFolder),
+          Pathing.toVaultPath(pathToDelete),
+        )
       ) {
         // Try to get UID from metadata cache (fast, no file I/O)
         const cache = this.app.metadataCache.getFileCache(file);
@@ -244,7 +261,10 @@ export class IndexCoordinator implements SettingsObserver {
       if (
         !isMarkdownFile(file) ||
         !this.settings.highlightsFolder ||
-        !file.path.startsWith(this.settings.highlightsFolder)
+        !Pathing.isAncestor(
+          Pathing.toVaultPath(this.settings.highlightsFolder),
+          Pathing.toVaultPath(file.path),
+        )
       ) {
         return;
       }
@@ -483,21 +503,17 @@ export class IndexCoordinator implements SettingsObserver {
 
   public async flushIndex(): Promise<void> {
     this.persistIndexDebounced.cancel();
-    try {
-      await this.indexDb.flush();
-    } catch (e) {
-      this.log.error("Failed to flush index", e as Error);
-      new Notice(`Failed to save index: ${e instanceof Error ? e.message : e}`, 8000);
-      throw e;
+    const result = await this.indexDb.flush();
+    if (isErr(result)) {
+      this.log.error("Failed to flush index", result.error);
+      new Notice(`Failed to save index: ${result.error}`, 8000);
+      throw result.error;
     }
   }
 
   public async flushIndexSafe(): Promise<AppResult<void>> {
     this.persistIndexDebounced.cancel();
-    return wrapResult(
-      () => this.indexDb.flush(),
-      (e) => ({ kind: "DbPersistFailed", path: "index.db", cause: e }) as const,
-    );
+    return this.indexDb.flush();
   }
 
   public isRebuildingIndex(): boolean {

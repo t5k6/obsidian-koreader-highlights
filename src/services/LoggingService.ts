@@ -1,5 +1,6 @@
 import type { Vault } from "obsidian";
 import { DEFAULT_LOGS_FOLDER } from "src/constants";
+import type { Logger } from "src/lib/core/Logger";
 import { safeStringify } from "src/lib/strings/stringUtils";
 import type { Disposable, KoreaderHighlightImporterSettings, SettingsObserver } from "../types";
 import { AsyncFileSink } from "./AsyncFileSink";
@@ -74,15 +75,12 @@ export class LoggingService implements SettingsObserver, Disposable {
     this.emit(LogLevel.ERROR, "ERROR", scope, args);
   }
 
-  public scoped(scope: string): {
-    info: (...args: unknown[]) => void;
-    warn: (...args: unknown[]) => void;
-    error: (...args: unknown[]) => void;
-  } {
+  public scoped(scope: string): Logger {
     return {
       info: (...args: unknown[]) => this.info(scope, ...args),
       warn: (...args: unknown[]) => this.warn(scope, ...args),
       error: (...args: unknown[]) => this.error(scope, ...args),
+      debug: (...args: unknown[]) => this.info(scope, ...args),
     };
   }
 

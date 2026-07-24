@@ -1,3 +1,5 @@
+import { unescapeHtml } from "../strings/stringUtils";
+
 /**
  * Shared text normalization utilities for metadata processing.
  *
@@ -16,27 +18,27 @@
  * the final output follows the same cleanliness rules.
  */
 export function finalizeStringList(items: string[]): string[] {
-	const seen = new Set<string>();
-	const result: string[] = [];
+  const seen = new Set<string>();
+  const result: string[] = [];
 
-	for (const item of items) {
-		const cleaned = item.trim();
+  for (const item of items) {
+    const cleaned = item.trim();
 
-		// Skip empty strings
-		if (cleaned.length === 0) continue;
+    // Skip empty strings
+    if (cleaned.length === 0) continue;
 
-		// Skip common placeholder values (case-insensitive)
-		const lower = cleaned.toLowerCase();
-		if (lower === "unknown" || lower === "n/a" || lower === "none") continue;
+    // Skip common placeholder values (case-insensitive)
+    const lower = cleaned.toLowerCase();
+    if (lower === "unknown" || lower === "n/a" || lower === "none") continue;
 
-		// Deduplicate (case-sensitive to preserve user's formatting choice)
-		if (seen.has(cleaned)) continue;
+    // Deduplicate (case-sensitive to preserve user's formatting choice)
+    if (seen.has(cleaned)) continue;
 
-		seen.add(cleaned);
-		result.push(cleaned);
-	}
+    seen.add(cleaned);
+    result.push(cleaned);
+  }
 
-	return result;
+  return result;
 }
 
 /**
@@ -47,11 +49,11 @@ export function finalizeStringList(items: string[]): string[] {
  * (which uses commas/semicolons) or user-edited YAML (which might use any delimiter).
  */
 export function splitOnDelimiters(text: string): string[] {
-	if (!text) return [];
+  if (!text) return [];
 
-	// Split on: comma, semicolon, ampersand, newline
-	// The regex /[,;&\n\r]+/ handles multiple delimiters in a row
-	return text.split(/[,;&\n\r]+/).filter(Boolean);
+  // Split on: comma, semicolon, ampersand, newline
+  // The regex /[,;&\n\r]+/ handles multiple delimiters in a row
+  return text.split(/[,;&\n\r]+/).filter(Boolean);
 }
 
 /**
@@ -64,19 +66,19 @@ export function splitOnDelimiters(text: string): string[] {
  * consistent title formatting.
  */
 export function cleanTitle(title: string | null | undefined): string {
-	if (!title) return "";
+  if (!title) return "";
 
-	let cleaned = title.trim();
+  let cleaned = title.trim();
 
-	// Remove HTML entities (common in KOReader metadata)
-	cleaned = cleaned.replace(/&[a-z]+;/gi, " ");
+  // Decode HTML entities (common in KOReader metadata)
+  cleaned = unescapeHtml(cleaned);
 
-	// Remove leading/trailing brackets, quotes, or parentheses (but only from edges)
-	cleaned = cleaned.replace(/^[[("']+/, "");
-	cleaned = cleaned.replace(/[\])"']+$/, "");
+  // Remove leading/trailing brackets, quotes, or parentheses (but only from edges)
+  cleaned = cleaned.replace(/^[[("']+/, "");
+  cleaned = cleaned.replace(/[\])"']+$/, "");
 
-	// Normalize multiple spaces to single space
-	cleaned = cleaned.replace(/\s+/g, " ");
+  // Normalize multiple spaces to single space
+  cleaned = cleaned.replace(/\s+/g, " ");
 
-	return cleaned.trim();
+  return cleaned.trim();
 }

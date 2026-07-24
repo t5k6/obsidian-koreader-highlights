@@ -2,8 +2,8 @@ import type { Annotation } from "src/types";
 import { isWithinGap } from "./formatUtils";
 
 export interface SuccessiveGroup {
-	annotations: Annotation[];
-	separators: (" " | " [...] ")[];
+  annotations: Annotation[];
+  separators: (" " | " [...] ")[];
 }
 
 /**
@@ -11,29 +11,29 @@ export interface SuccessiveGroup {
  * Pure and side-effect free.
  */
 export function groupSuccessiveHighlights(
-	anno: Annotation[],
-	maxHighlightGap: number,
+  annotations: Annotation[],
+  maxHighlightGap: number,
 ): SuccessiveGroup[] {
-	const groups: SuccessiveGroup[] = [];
-	let current: Annotation[] = [];
-	let seps: (" " | " [...] ")[] = [];
+  const groups: Annotation[][] = [];
+  let current: Annotation[] = [];
 
-	for (let i = 0; i < anno.length; i++) {
-		const h = anno[i];
+  for (const anno of annotations) {
+    const prev = current[current.length - 1];
+    if (prev && !isWithinGap(prev, anno, maxHighlightGap)) {
+      groups.push(current);
+      current = [];
+    }
+    current.push(anno);
+  }
 
-		if (current.length) {
-			const prev = current[current.length - 1];
-			seps.push(isWithinGap(prev, h, maxHighlightGap) ? " " : " [...] ");
-		}
+  if (current.length) {
+    groups.push(current);
+  }
 
-		current.push(h);
-
-		const next = anno[i + 1];
-		if (!next || !isWithinGap(h, next, maxHighlightGap)) {
-			groups.push({ annotations: current, separators: seps });
-			current = [];
-			seps = [];
-		}
-	}
-	return groups;
+  return groups.map((g) => ({
+    annotations: g,
+    separators: g
+      .slice(1)
+      .map((_, i) => (isWithinGap(g[i], g[i + 1], maxHighlightGap) ? " " : " [...] ")),
+  }));
 }

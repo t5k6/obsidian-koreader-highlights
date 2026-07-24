@@ -6,21 +6,21 @@ type LabelSet = { inProgress: string; original?: string };
  * Interface for components that can be disabled and have button text
  */
 interface ButtonLike {
-	setDisabled(disabled: boolean): void;
-	setButtonText(text: string): void;
-	buttonEl?: { innerText?: string };
+  setDisabled(disabled: boolean): void;
+  setButtonText(text: string): void;
+  buttonEl?: { innerText?: string };
 }
 
 /**
  * Type guard for ButtonComponent with safer property checking
  */
 function isButtonComponent(x: unknown): x is ButtonComponent & ButtonLike {
-	return (
-		!!x &&
-		typeof x === "object" &&
-		typeof (x as ButtonLike).setDisabled === "function" &&
-		typeof (x as ButtonLike).setButtonText === "function"
-	);
+  return (
+    !!x &&
+    typeof x === "object" &&
+    typeof (x as ButtonLike).setDisabled === "function" &&
+    typeof (x as ButtonLike).setButtonText === "function"
+  );
 }
 
 /**
@@ -29,32 +29,32 @@ function isButtonComponent(x: unknown): x is ButtonComponent & ButtonLike {
  * Supports both ButtonComponent and HTMLElement with proper error handling.
  */
 export async function runAsyncAction<T>(
-	component: ButtonComponent | HTMLElement,
-	action: () => Promise<T>,
-	labels: LabelSet,
+  component: ButtonComponent | HTMLElement,
+  action: () => Promise<T>,
+  labels: LabelSet,
 ): Promise<T> {
-	if (isButtonComponent(component)) {
-		const originalText = component.buttonEl?.innerText ?? "";
-		component.setDisabled(true);
-		component.setButtonText(labels.inProgress);
-		try {
-			return await action();
-		} finally {
-			component.setDisabled(false);
-			component.setButtonText(labels.original ?? originalText);
-		}
-	}
+  if (isButtonComponent(component)) {
+    const originalText = component.buttonEl?.innerText ?? "";
+    component.setDisabled(true);
+    component.setButtonText(labels.inProgress);
+    try {
+      return await action();
+    } finally {
+      component.setDisabled(false);
+      component.setButtonText(labels.original ?? originalText);
+    }
+  }
 
-	const el = component;
-	const originalAria = el.ariaLabel ?? "";
-	el.classList.add("is-disabled");
-	el.style.pointerEvents = "none";
-	el.ariaLabel = labels.inProgress;
-	try {
-		return await action();
-	} finally {
-		el.classList.remove("is-disabled");
-		el.style.pointerEvents = "";
-		el.ariaLabel = labels.original ?? originalAria;
-	}
+  const el = component;
+  const originalAria = el.ariaLabel ?? "";
+  el.classList.add("is-disabled");
+  el.style.pointerEvents = "none";
+  el.ariaLabel = labels.inProgress;
+  try {
+    return await action();
+  } finally {
+    el.classList.remove("is-disabled");
+    el.style.pointerEvents = "";
+    el.ariaLabel = labels.original ?? originalAria;
+  }
 }

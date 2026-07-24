@@ -41,7 +41,7 @@ export function generateUid(): string {
 export function extractUidFromFrontmatter(
   fm: Record<string, unknown> | undefined | null,
 ): string | undefined {
-  if (!fm || typeof fm !== "object") return undefined;
+  if (!fm || typeof fm !== "object") return;
   const v = (fm as any)[KOHL_UID_KEY];
   return typeof v === "string" && validateUid(v) ? v : undefined;
 }

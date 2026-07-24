@@ -1,7 +1,7 @@
 import type { App, TFile } from "obsidian";
-import { extractUidFromFrontmatter } from "src/core/uidRules";
 import { isAbortError, KeyedQueue, throwIfAborted } from "src/lib/concurrency";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
+import { extractUidFromFrontmatter } from "src/lib/core/uidRules";
 import type { AppFailure, AppResult, ParseFailure } from "src/lib/errors/types";
 import * as noteCore from "src/lib/noteCore";
 import { isTFile } from "src/lib/obsidian/typeguards";
@@ -193,7 +193,7 @@ export class NoteEditorService implements FileMetadataExtractor {
       if (!isAbortError(e)) {
         this.log.warn(`extractUid failed for ${file.path}`, e);
       }
-      return undefined;
+      return;
     }
   }
 
@@ -216,14 +216,23 @@ export class NoteEditorService implements FileMetadataExtractor {
     return !isErr(parsed) ? parsed.value.frontmatter : null;
   }
 
-  // TODO: Optimize readPartial to read only the first few bytes instead of the entire file, to avoid unnecessary I/O and memory allocation for large files.
+  /**
+   * Reads the first N bytes of a file as text, without decoding the entire file.
+   * Used to extract frontmatter from files that miss the metadata cache.
+   *
+   * Note: Obsidian's DataAdapter does not support true partial reads from disk.
+   * Using readBinary avoids the full UTF-8 decode that readVaultText would perform,
+   * reducing memory pressure for large files.
+   */
   private async readPartial(file: TFile, bytes: number): Promise<string> {
-    const r = await this.fs.readVaultText(file.path);
-    if (isErr(r)) {
-      this.log.warn(`readPartial failed for ${file.path}`, r.error);
+    try {
+      const buffer = await this.app.vault.adapter.readBinary(file.path);
+      const partial = buffer.slice(0, bytes);
+      return new TextDecoder().decode(partial);
+    } catch (e) {
+      this.log.warn(`readPartial failed for ${file.path}`, e);
       return "";
     }
-    return r.value.slice(0, bytes);
   }
 
   public async setFrontmatterFields(file: TFile, patch: Record<string, unknown>): Promise<void> {

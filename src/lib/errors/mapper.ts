@@ -13,7 +13,7 @@ export function getFsCode(e: unknown): string | undefined {
     const m = msg.match(/\b(E[A-Z0-9]{2,})\b/);
     if (m) return m[1];
   }
-  return undefined;
+  return;
 }
 
 /**

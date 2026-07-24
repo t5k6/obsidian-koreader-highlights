@@ -1,28 +1,34 @@
 import { sha1Hex } from "src/lib/core/crypto";
 import { err, ok, type Result } from "src/lib/core/result";
 import type { CfiParseError } from "src/lib/errors/types";
+import { positionKey } from "src/lib/parsing/luaParser";
 import { normalizeWhitespace } from "src/lib/strings/stringUtils";
 import type { Annotation, PositionObject } from "src/types";
 
 interface CfiParts {
-  fullPath: string; // e.g., /6/14[id6]!/4/2/6/2,/1
+  fullPath: string;
   offset: number;
 }
 
 // Group 1: Base path (optional, ends with !)
 // Group 2: Node steps after !
-// Group 3: Text node index (e.g., 1 in /1:28)
-// Group 4: Start offset for pos0
-// Group 5: End offset for pos0 (optional)
-// OR
-// Group 6: Text node index for pos1
-// Group 7: End offset for pos1
-const CFI_REGEX_COMBINED =
-  /epubcfi\(([^!]*!)?([^,]+)(?:,\/(\d+):(\d+)(?:,\/\d+:\d+)?)?(?:,\/(\d+):(\d+))?\)$/;
+// Group 3: Start text node index  (e.g. /1:28)
+// Group 4: Start offset
+// Group 5: End text node index    (optional)
+// Group 6: End offset             (optional)
+const CFI_REGEX = /epubcfi\(([^!]*!)?([^,]+)(?:,\/(\d+):(\d+))?(?:,\/(\d+):(\d+))?\)$/;
 
-// Type guard function
-function isPositionObject(obj: any): obj is PositionObject {
-  return obj && typeof obj === "object" && "x" in obj && "y" in obj;
+function isPositionObject(obj: unknown): obj is PositionObject {
+  const o = obj as Record<string, unknown>;
+  return (
+    typeof obj === "object" &&
+    obj !== null &&
+    !Array.isArray(obj) &&
+    typeof o.x === "number" &&
+    Number.isFinite(o.x as number) &&
+    typeof o.y === "number" &&
+    Number.isFinite(o.y as number)
+  );
 }
 
 /**
@@ -63,8 +69,7 @@ export function parsePosition(
  * @returns A Result containing the parsed parts or a structured error.
  */
 export function parseCfi(cfi: string): Result<CfiParts, CfiParseError> {
-  const match = cfi.match(CFI_REGEX_COMBINED);
-
+  const match = cfi.match(CFI_REGEX);
   if (!match) {
     return err({ kind: "CFI_PARSE_FAILED", cfi });
   }
@@ -75,6 +80,7 @@ export function parseCfi(cfi: string): Result<CfiParts, CfiParseError> {
   let textNodeIndexStr: string | undefined;
   let offsetStr: string | undefined;
 
+  // Prefer the first (start) range; fallback to the second (end) range.
   if (match[3] !== undefined && match[4] !== undefined) {
     textNodeIndexStr = match[3];
     offsetStr = match[4];
@@ -93,11 +99,7 @@ export function parseCfi(cfi: string): Result<CfiParts, CfiParseError> {
   }
 
   const fullPath = `${basePath}${nodeSteps},/${textNodeIndex}`;
-
-  return ok({
-    fullPath: fullPath,
-    offset: offset,
-  });
+  return ok({ fullPath, offset });
 }
 
 /**
@@ -226,11 +228,9 @@ export function isWithinGap(a: Annotation, b: Annotation, maxGap: number): boole
  */
 export function computeAnnotationId(annotation: Annotation): string {
   const { pageno, pageref, pos0, pos1, text, note } = annotation;
-  // Use the canonical normalizeWhitespace function for text and note normalization
   const normalizedText = normalizeWhitespace(text || "").toLowerCase();
   const normalizedNote = normalizeWhitespace(note || "").toLowerCase();
-  const input = `${pageno}|${pageref ?? ""}|${pos0}|${pos1}|${normalizedText}|${normalizedNote}`;
-
+  const input = `${pageno}|${pageref ?? ""}|${positionKey(pos0)}|${positionKey(pos1)}|${normalizedText}|${normalizedNote}`;
   return sha1Hex(input, { normalizeEol: true }).slice(0, 16);
 }
 

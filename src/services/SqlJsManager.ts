@@ -1,4 +1,3 @@
-import path from "node:path";
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
 import { SQLITE_WASM } from "src/binaries/sql-wasm-base64";
 import { INDEX_DB_VERSION } from "src/constants";
@@ -157,7 +156,7 @@ export class SqlJsManager implements Disposable {
     const copy = data.slice();
     const buffer = copy.buffer;
 
-    if (path.isAbsolute(filePath)) {
+    if (isAbsolutePath(filePath)) {
       const w = await this.fsService.writeBinaryAuto(filePath, new Uint8Array(buffer));
       if (isErr(w)) {
         this.log.error(`Failed to persist database: ${filePath}`, w.error);
@@ -224,4 +223,9 @@ export class SqlJsManager implements Disposable {
 
     this.getSqlJsLazy = asyncLazy<SqlJsStatic>(() => this.createSqlJsInstance());
   }
+}
+
+/** Checks if a path is absolute in a platform-agnostic way (no Node.js dependency). */
+function isAbsolutePath(p: string): boolean {
+  return p.startsWith("/") || /^[A-Za-z]:[/\\]/.test(p);
 }

@@ -150,10 +150,10 @@ function parseAuthor(author: string): string {
   // Trim first to ensure regex patterns work correctly
   const trimmed = author.trim();
 
-  // Strip wikilink syntax: [[Display|Canonical]] → Canonical (or Display if no pipe)
+  // Strip wikilink syntax: [[Canonical|Display]] → Canonical (or full match if no pipe)
   const wikilinkMatch = trimmed.match(/^\[\[(.+?)(?:\|(.+?))?\]\]$/);
   if (wikilinkMatch) {
-    return wikilinkMatch[2] || wikilinkMatch[1]; // Prefer canonical, fallback to display
+    return wikilinkMatch[1]; // Canonical target (match[1]), not display alias (match[2])
   }
 
   // Strip plain tags or other markup if added later: "#tag/content" or "@tag/content" → "content"
@@ -163,10 +163,10 @@ function parseAuthor(author: string): string {
 function parseKeywordLink(keyword: string): string {
   if (typeof keyword !== "string") return "";
 
-  // Strip wikilink syntax: [[Display|Canonical]] → Canonical (or Display if no pipe)
+  // Strip wikilink syntax: [[Canonical|Display]] → Canonical (or full match if no pipe)
   const wikilinkMatch = keyword.match(/^\[\[(.+?)(?:\|(.+?))?\]\]$/);
   if (wikilinkMatch) {
-    return wikilinkMatch[2] || wikilinkMatch[1]; // Prefer canonical, fallback to display
+    return wikilinkMatch[1]; // Canonical target (match[1]), not display alias (match[2])
   }
 
   return keyword.trim();
@@ -179,7 +179,7 @@ export function parseTitle(value: unknown): string {
     // Strip any potential wikilink or tag markup (future-proof)
     const wikilinkMatch = value.match(/^\[\[(.+?)(?:\|(.+?))?\]\]$/);
     if (wikilinkMatch) {
-      return cleanTitle(wikilinkMatch[2] || wikilinkMatch[1]);
+      return cleanTitle(wikilinkMatch[1]); // Canonical target (match[1]), not display alias (match[2])
     }
 
     // Use cleanTitle for consistent title normalization
@@ -218,7 +218,7 @@ export function normalizeFrontmatter(fm: Record<string, unknown>): NormalizedMet
       const match = val.match(/(\d+)/);
       return match ? Number.parseInt(match[1], 10) : undefined;
     }
-    return undefined;
+    return;
   };
 
   /**
@@ -228,7 +228,7 @@ export function normalizeFrontmatter(fm: Record<string, unknown>): NormalizedMet
    */
   const parseTimeToSeconds = (val: unknown): number | undefined => {
     if (typeof val === "number") return val;
-    if (typeof val !== "string") return undefined;
+    if (typeof val !== "string") return;
 
     // Check for simple string number "12345"
     if (/^\d+$/.test(val.trim())) {
@@ -270,7 +270,7 @@ export function normalizeFrontmatter(fm: Record<string, unknown>): NormalizedMet
       const match = val.match(/(\d+)/);
       return match ? Number.parseInt(match[1], 10) : undefined;
     }
-    return undefined;
+    return;
   };
 
   // Helper to parse dates (ISO strings or timestamps)
@@ -280,7 +280,7 @@ export function normalizeFrontmatter(fm: Record<string, unknown>): NormalizedMet
       const timestamp = new Date(val).getTime();
       return Number.isFinite(timestamp) ? timestamp : undefined;
     }
-    return undefined;
+    return;
   };
 
   // Normalize status from frontmatter (handles legacy "complete" -> "completed")

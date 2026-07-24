@@ -23,6 +23,7 @@ import type {
   NoteUpdater,
   TemplateData,
 } from "src/types";
+import { deepEqual } from "./core/objectUtils";
 import { err, isErr, ok, type Result } from "./core/result";
 import type { ParseFailure } from "./errors/types";
 import { FRONTMATTER_REGEX, parseFrontmatter } from "./frontmatter";
@@ -141,13 +142,7 @@ export function areFrontmattersEqual(
   a: Record<string, unknown>,
   b: Record<string, unknown>,
 ): boolean {
-  // Simple structural equality sufficient for skipping edits
-  // We rely on Obsidian's stringifyYaml to normalize order/format mostly
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
-    return false;
-  }
+  return deepEqual(a, b);
 }
 
 export function extractFrontmatter(content: string): string | null {

@@ -1,5 +1,6 @@
-import type { LoggingService } from "src/services/LoggingService";
 import type { AsyncLoader, Cache, Disposable } from "src/types";
+import type { Logger } from "../core/Logger";
+import { NoOpLogger } from "../core/Logger";
 import type { AppResult } from "../errors/types";
 import { memoizeAsync, SimpleCache } from "./SimpleCache";
 import type { IterableCache } from "./types";
@@ -11,11 +12,11 @@ export type MemoizedLoader<K, V> = (key: K) => Promise<AppResult<V>>;
  * This is the single, public entry point for cache management within services.
  */
 export class CacheManager implements Disposable {
-  private readonly log; // This can be undefined
+  private readonly log: Logger;
   private readonly registry = new Map<string, Cache<unknown, unknown>>();
 
-  constructor(private loggingService?: LoggingService) {
-    this.log = this.loggingService?.scoped("CacheManager");
+  constructor(logger?: Logger) {
+    this.log = logger ?? NoOpLogger;
   }
 
   /** Creates and registers a new LRU-like cache. */
@@ -33,7 +34,7 @@ export class CacheManager implements Disposable {
   /** Registers an existing cache instance. */
   public register<T extends Cache<any, any>>(name: string, cache: T): T {
     if (this.registry.has(name)) {
-      this.log?.warn(`Overwriting already registered cache "${name}"`);
+      this.log.warn(`Overwriting already registered cache "${name}"`);
     }
     this.registry.set(name, cache);
     return cache;
@@ -47,8 +48,21 @@ export class CacheManager implements Disposable {
   /** Retrieves a registered cache by name. */
   public get<T extends Cache<any, any>>(name: string): T {
     const c = this.registry.get(name) as T | undefined;
-    if (!c) throw new Error(`Cache "${name}" not found`);
+    if (!c) {
+      const available = this.keys().join(", ") || "none";
+      throw new Error(`Cache "${name}" not found. Available: ${available}`);
+    }
     return c;
+  }
+
+  /** Safely retrieves a cache without throwing. */
+  public tryGet<T extends Cache<any, any>>(name: string): T | undefined {
+    return this.registry.get(name) as T | undefined;
+  }
+
+  /** Checks if a cache is registered. */
+  public has(name: string): boolean {
+    return this.registry.has(name);
   }
 
   /** Clears caches by pattern; returns number cleared. Supports wildcards * and ?. */
@@ -60,7 +74,7 @@ export class CacheManager implements Disposable {
         try {
           cache.clear();
         } catch (e) {
-          this.log?.warn(`Error while clearing cache`, e);
+          this.log.warn(`Error while clearing cache`, e);
         }
       }
     } else {
@@ -78,13 +92,13 @@ export class CacheManager implements Disposable {
             cache.clear();
             clearedCount++;
           } catch (e) {
-            this.log?.warn(`Error while clearing cache "${name}"`, e);
+            this.log.warn(`Error while clearing cache "${name}"`, e);
           }
         }
       }
     }
 
-    this.log?.info(
+    this.log.info(
       pattern
         ? `Cleared ${clearedCount} cache(s) via pattern "${pattern}".`
         : `Cleared all ${clearedCount} cache(s).`,
@@ -101,12 +115,12 @@ export class CacheManager implements Disposable {
           cache.clear();
           clearedCount++;
         } catch (e) {
-          this.log?.warn(`Error while clearing cache "${name}"`, e);
+          this.log.warn(`Error while clearing cache "${name}"`, e);
         }
       }
     }
     if (clearedCount > 0) {
-      this.log?.info(`Cleared ${clearedCount} cache(s) via predicate.`);
+      this.log.info(`Cleared ${clearedCount} cache(s) via predicate.`);
     }
     return clearedCount;
   }
@@ -138,13 +152,30 @@ export class CacheManager implements Disposable {
     return Array.from(this.registry.keys());
   }
 
+  /** Returns debug-friendly stats for all registered caches. */
+  public getStats(): Record<string, { size: number; type: string }> {
+    const stats: Record<string, { size: number; type: string }> = {};
+    for (const [name, cache] of this.registry) {
+      const c = cache as SimpleCache<any, any>;
+      stats[name] = {
+        size: c.activeSize ?? c.size,
+        type: c instanceof SimpleCache ? "SimpleCache" : "External",
+      };
+    }
+    return stats;
+  }
+
   /** Clears all registered caches on disposal. */
   public dispose(): void {
     const count = this.registry.size;
     for (const cache of this.registry.values()) {
-      cache.clear();
+      try {
+        cache.clear();
+      } catch (e) {
+        this.log.warn("Error during cache disposal", e);
+      }
     }
     this.registry.clear();
-    this.log?.info(`Disposed and cleared all ${count} caches.`);
+    this.log.info(`Disposed and cleared all ${count} caches.`);
   }
 }

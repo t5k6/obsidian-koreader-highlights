@@ -8,10 +8,9 @@ import { hasAnnotations, parse as parseMetadata } from "src/lib/parsing/luaParse
 import { Pathing } from "src/lib/pathing";
 import type KoreaderImporterPlugin from "src/main";
 import type { ImportService } from "src/services/import/ImportService";
+import type { InteractionService } from "src/services/ui/InteractionService";
 import { notifyOnError } from "src/services/ui/notificationUtils";
-import { InteractionModal } from "src/ui/InteractionModal";
-import { RestoreBackupModal } from "src/ui/RestoreBackupModal";
-import { withProgress } from "src/ui/utils/progress";
+import { withProgress } from "src/services/ui/progress";
 import type { DeviceService } from "../device/DeviceService";
 import type { FileSystemService } from "../FileSystemService";
 import type { LoggingService } from "../LoggingService";
@@ -43,6 +42,7 @@ export class CommandManager {
     private readonly fs: FileSystemService,
     private readonly noteEditorService: NoteEditorService,
     private readonly persistence: NotePersistenceService,
+    private readonly interactionService: InteractionService,
   ) {
     this.log = this.loggingService.scoped("CommandManager");
   }
@@ -205,10 +205,6 @@ export class CommandManager {
               message: () => "Refresh failed. See console for details.",
             })
               .then((res) => {
-                if (res.status === "skipped") {
-                  new Notice("No active file to refresh.", 4000);
-                  return;
-                }
                 const changed = !!res.data?.changed;
                 new Notice(
                   changed
@@ -257,10 +253,6 @@ export class CommandManager {
               message: () => "Finalize failed. See console for details.",
             })
               .then((res) => {
-                if (res.status === "skipped") {
-                  new Notice("No active file to finalize.", 4000);
-                  return;
-                }
                 const changed = !!res.data?.changed;
                 new Notice(
                   changed
@@ -338,7 +330,7 @@ export class CommandManager {
    * Trigger full reset with confirmation.
    */
   async executeFullResetWithConfirm(): Promise<CmdResult> {
-    const confirmed = await InteractionModal.confirm(this.app, {
+    const confirmed = await this.interactionService.confirm({
       title: "Reset KOReader Importer?",
       message:
         "This will delete the plugin's index files and caches. Your actual highlight notes in the vault are not affected. This action will also reload the plugin to ensure a completely clean state. Continue?",
@@ -580,7 +572,7 @@ export class CommandManager {
    * @param scanErrors - Array of files that failed to read or parse
    */
   private async createOrUpdateScanNote(
-    sdrFilePaths: string[],
+    filesWithHighlights: string[],
     filesWithoutHighlights?: string[],
     scanErrors?: { path: string; error: string }[],
   ): Promise<AppResult<void>> {
@@ -590,7 +582,7 @@ export class CommandManager {
 
     const mountPoint = await this.device.getActiveScanPath();
     const reportContent = this.generateReportContent(
-      sdrFilePaths,
+      filesWithHighlights,
       mountPoint ?? "",
       filesWithoutHighlights ?? [],
       scanErrors ?? [],
@@ -609,7 +601,7 @@ export class CommandManager {
    * Generates the markdown content for the scan report note.
    */
   private generateReportContent(
-    sdrFilePaths: string[],
+    filesWithHighlights: string[],
     usedMountPoint: string,
     filesWithoutHighlights: string[],
     scanErrors: { path: string; error: string }[],
@@ -617,13 +609,14 @@ export class CommandManager {
     const usedMount = usedMountPoint || this.plugin.settings.koreaderScanPath;
     let content = `# KOReader SDR Scan Report\n\n`;
     content += `Scan path: ${usedMount || "<unknown>"}\n\n`;
-    const totalFiles = sdrFilePaths.length + filesWithoutHighlights.length + scanErrors.length;
+    const totalFiles =
+      filesWithHighlights.length + filesWithoutHighlights.length + scanErrors.length;
     if (!totalFiles) {
       content += `No KOReader highlight metadata files (SDR) were found.\n`;
       return content;
     }
 
-    const withHighlightsCount = sdrFilePaths.length;
+    const withHighlightsCount = filesWithHighlights.length;
     const withoutHighlightsCount = filesWithoutHighlights.length;
     const errorCount = scanErrors.length;
 
@@ -633,8 +626,8 @@ export class CommandManager {
     content += `- Errors: ${errorCount}\n\n`;
 
     content += `Files with highlights:\n`;
-    if (sdrFilePaths.length) {
-      content += sdrFilePaths
+    if (filesWithHighlights.length) {
+      content += filesWithHighlights
         .map((metadataFilePath) => {
           const relativePath = usedMount
             ? Pathing.systemRelative(usedMount, metadataFilePath).replace(/\\/g, "/")
@@ -828,7 +821,7 @@ export class CommandManager {
         ? completedFiles.map((f) => f.basename).join(", ")
         : `${completedFiles.length} files`;
 
-    const confirmed = await InteractionModal.confirm(this.app, {
+    const confirmed = await this.interactionService.confirm({
       title: `Clean up ${completedFiles.length} completed book${completedFiles.length === 1 ? "" : "s"}?`,
       message: `Found ${completedFiles.length} completed books: ${fileList}. Remove tracking comments from these files? This action cannot be undone.`,
       ctaText: "Clean up",
@@ -887,15 +880,7 @@ export class CommandManager {
    * @param file - The file to restore
    */
   async executeRestoreFromBackup(file: TFile): Promise<void> {
-    try {
-      const modal = new RestoreBackupModal(this.app, this.persistence, file);
-
-      await modal.openAndAwaitResult();
-      // The modal handles all notices (success/failure) internally
-    } catch (error) {
-      console.error("Restore failed:", error);
-      new Notice("Restore failed. Check console for details.", 5000);
-    }
+    await this.interactionService.showRestoreBackup(this.persistence, file);
   }
 
   /**
@@ -903,7 +888,7 @@ export class CommandManager {
    * current comment style defined in settings.commentStyle.
    * Uses progress UI, supports cancellation, and runs with bounded concurrency.
    */
-  private async _convertAllToCurrentStyle(signal?: AbortSignal): Promise<ConversionSummary> {
+  private async _convertAllToCurrentStyle(outerSignal?: AbortSignal): Promise<ConversionSummary> {
     const folder = this.plugin.settings.highlightsFolder;
     const summary: ConversionSummary = { scanned: 0, changed: 0 };
 
@@ -943,7 +928,7 @@ export class CommandManager {
         title: "Converting comment style",
         showWhenTotalIsZero: true,
         autoMessage: false,
-        signal,
+        signal: outerSignal,
       },
     );
 

@@ -1,4 +1,4 @@
-# KOReader Highlights Importer — Architecture (v1.4.4)
+# KOReader Highlights Importer — Architecture (v1.4.6)
 
 This document explains how the plugin is structured, why it is structured that way, and how to work within this architecture safely.
 
@@ -10,6 +10,18 @@ This document explains how the plugin is structured, why it is structured that w
 - [6. Concurrency Strategy](#6-concurrency-strategy)
 - [7. The Chain of Trust: Core Data Flow](#7-the-chain-of-trust-core-data-flow)
 - [8. Deep Dives into Core Components](#8-deep-dives-into-core-components)
+  - [8.1 NotePersistenceService & the UID–Snapshot Bond](#81-notepersistenceservice--the-uid-snapshot-bond)
+  - [8.2 Lua Parser & Performance Optimization](#82-lua-parser--performance-optimization)
+  - [8.3 MergeHandler: The 3-Way Merge Engine](#83-mergehandler-the-3-way-merge-engine)
+  - [8.4 IndexCoordinator & the Resilient Index](#84-indexcoordinator--the-resilient-index)
+  - [8.5 ImportService: The Import Facade](#85-importservice-the-import-facade)
+  - [8.6 DuplicateFinder: Resolving Book Identity](#86-duplicatefinder-resolving-book-identity)
+  - [8.7 CommandManager: User Command Orchestration](#87-commandmanager-user-command-orchestration)
+  - [8.8 TemplateManager & the Template System](#88-templatemanager--the-template-system)
+  - [8.9 NoteEditorService: Atomic Note Editing](#89-noteeditorservice-atomic-note-editing)
+  - [8.10 VaultBookScanner: Streaming Vault Traversal](#810-vaultbookscanner-streaming-vault-traversal)
+  - [8.11 Metadata Subsystem (lib/metadata/)](#811-metadata-subsystem-libmetadata)
+  - [8.12 DeviceService & Heuristic Discovery](#812-deviceservice--heuristic-discovery)
 - [9. Cache Subsystem](#9-cache-subsystem)
 - [10. Evolution: Stable Contracts vs Evolving Details](#10-evolution-stable-contracts-vs-evolving-details)
 
@@ -87,9 +99,9 @@ The **Shell** is the outer layer. It owns all side effects and integration point
 
 ### 2.2 Functional Core
 
-The **Core** is the inner layer. It consists of **pure**, deterministic functions and data structures.
+The **Core** is the inner layer. It consists of **pure**, deterministic functions and data structures — plus reusable **infrastructure utilities** that are stateful but framework‑agnostic.
 
-**Responsibilities**
+**Pure Responsibilities**
 
 - Parsing KOReader / Lua data
 - Transforming annotations into Markdown
@@ -98,13 +110,20 @@ The **Core** is the inner layer. It consists of **pure**, deterministic function
 - Path normalization and slug generation
 - Validation, formatting, general utilities
 
+**Infrastructure Utilities**
+
+The `lib/` directory also contains reusable infrastructure that is stateful (not purely functional) but framework‑agnostic. These are acceptable in `lib/` because they have no dependency on Obsidian or the Shell:
+
+- `lib/concurrency/` — Concurrency primitives (`Mutex`, `KeyedQueue`, `runPool`) that manage internal state for safe parallelism
+- `lib/cache/CacheManager` — Centralized cache registry with create/clear/invalidation operations
+
 **Properties**
 
-- No side effects
-- No direct Obsidian APIs
-- No direct file I/O, UI, or global state
+- No direct Obsidian APIs (boundaries enforced via minimal interfaces like `Logger` and `FileAdapter`)
+- No direct file I/O, UI, or global plugin state
+- Pure functions cause no side effects; infrastructure utilities encapsulate their state internally
 
-**Examples**
+**Examples — Pure**
 
 - `src/lib/templateCore.ts`
 - `src/lib/frontmatter.ts`
@@ -112,6 +131,12 @@ The **Core** is the inner layer. It consists of **pure**, deterministic function
 - `src/lib/pathing.ts`
 - `src/lib/core/result.ts`
 - `src/lib/errors/*`
+
+**Examples — Infrastructure**
+
+- `src/lib/concurrency/Mutex.ts`
+- `src/lib/concurrency/KeyedQueue.ts`
+- `src/lib/cache/CacheManager.ts`
 
 A Core function may transform annotation data into Markdown, but **never** writes files or shows a `Notice`. The Shell calls it and performs side effects.
 
@@ -127,37 +152,60 @@ The repository layout encodes the architecture.
   Plugin entrypoint. Initializes DI container, registers services, and wires Shell components.
 
 - `core/`
-  Infrastructure and cross‑cutting setup:
-  - DI container (`DIContainer.ts`, `tokens.ts`, `registerServices.ts`)
-  - Settings schema (`settingsSchema.ts`)
-  - Plugin data persistence (`PluginDataStore.ts`)
-  - UID rules (`uidRules.ts`)
-  - Migrations (`MigrationManager.ts`)
+  Pure DI and wiring infrastructure. No plugin‑specific business logic.
+  - `DIContainer.ts` — Dependency injection container
+  - `tokens.ts` — DI token definitions
+  - `registerServices.ts` — Service registration (wires all layers)
+  
+  Former occupants (`PluginDataStore`, `MigrationManager`, `settingsSchema.ts`, `uidRules.ts`, `deepMerge.ts`) were relocated to their proper layers during the architectural audit (see `lib/` and `services/` below).
 
 - `services/` (**Stateful Shell**)
   Domain‑oriented services that orchestrate I/O, Core logic, and state.
-  - `services/vault/` — Vault integration (e.g. `IndexCoordinator`, `NotePersistenceService`)
-  - `services/import/` — Import orchestration (`ImportService`, planners/executors)
+  - `services/vault/` — Vault integration (e.g. `IndexCoordinator`, `NotePersistenceService`, `DuplicateFinder`, `MergeHandler`, `VaultBookScanner`)
+  - `services/import/` — Import orchestration (`ImportService`, `importPlanner.ts`, `importExecutor.ts`, `types.ts` — flat, no subdirectories)
   - `services/device/` — KOReader device discovery and validation
-  - `services/parsing/` — Hybrid services that combine `lib` logic with file access
-  - `services/ui/` — Shell services focused on UI integration
+  - `services/parsing/` — Hybrid services that combine `lib` logic with file access (`TemplateManager`, `NoteEditorService`)
+  - `services/command/` — Command registration and execution (`CommandManager`)
+  - `services/ui/` — Shell services focused on UI integration (`IndexRebuildStatusService`, `notificationUtils`)
+  - `services/MigrationManager.ts` — Multi‑phase data migration engine (moved from `core/` per architectural audit)
+  - `services/PluginDataStore.ts` — Persisted settings I/O (moved from `core/` per architectural audit)
 
 - `lib/` (**Functional Core**)
-  Framework‑agnostic, reusable logic, organized into semantic sub-packages.
-  - `lib/parsing/` — Lua AST processing and metadata extraction
-  - `lib/formatting/` — Date, highlight styling (Markdown escaping), and grouping logic
-  - `lib/merge/` — 3-way merge implementation
-  - `lib/core/` — Result types, object/string utilities
-  - `lib/errors/` — Discriminated union of application failure types
-  - `lib/concurrency/`, `lib/cache/`, `lib/database/` — Low-level primitives
-  - `lib/obsidian/` — Narrow adapters for Obsidian types
+  Framework‑agnostic, reusable logic, organized into semantic sub-packages. Also includes top-level modules for frequently-used pure functions:
+  - `lib/parsing/` — Lua AST processing and metadata extraction (`luaParser.ts`, `highlightExtractor.ts`)
+  - `lib/formatting/` — Date formatting, highlight styling, Markdown escaping, annotation grouping, and highlight key computation
+  - `lib/merge/` — 3-way merge implementation (`mergeCore.ts`, `diffCore.ts`)
+  - `lib/metadata/` — Book metadata normalization, field mapping, identity (book key generation), formatting, and text utilities
+  - `lib/strings/` — Domain-agnostic string manipulation primitives (HTML escaping, Markdown escaping, whitespace normalization)
+  - `lib/core/` — Result types, object utilities, timing helpers, cryptographic hashing (`crypto.ts`), deep merge (`deepMerge.ts`), UID generation/validation (`uidRules.ts`), settings schema normalization (`settingsSchema.ts`), plus cross-cutting interfaces:
+    - `Logger.ts` — Minimal `Logger` interface (`info`, `warn`, `error`) used to decouple `lib/` and `core/` modules from the concrete `LoggingService` in `services/`. Includes a `NoOpLogger` implementation for safe no-op logging.
+    - `FileAdapter.ts` — Minimal filesystem adapter interface (`rename`, `remove`, `writeBinary`, `readBinary`) used to decouple `lib/` retry utilities from Obsidian's `Vault` type.
+  - `lib/errors/` — Discriminated union of application failure types (`types.ts`, `mapper.ts`)
+  - `lib/concurrency/` — Low-level concurrency primitives (`runPool`, `KeyedQueue`, `withTimeout`, `retry`, `ConcurrentDatabase`, cancellation, scan utilities)
+  - `lib/cache/` — Centralized caching subsystem (`CacheManager`, `SimpleCache`, `memoizeAsync`)
+  - `lib/database/` — Pure SQLite utilities and shared types (`statisticsCore.ts`, `queryBuilders.ts`, `errorUtils.ts`, `types.ts`). `queryBuilders.ts` contains type-safe SQL query builders, execution helpers, and row mappers (moved from `services/vault/index/schema.ts`). `indexRepository.ts` was relocated to `services/vault/index/IndexRepository.ts` since it orchestrated real database transactions.
+  - `lib/obsidian/` — Narrow adapters and type guards for Obsidian types
+  - Top-level `lib/*.ts` files — Standalone pure modules for common operations:
+    - `backupCore.ts` - Backup filename parsing and path hash computation
+    - `cache.ts` - Re-exports from `lib/cache/` for convenient importing
+    - `collections.ts` - Async iteration utilities
+    - `data-integrity.ts` - File write verification via SHA-1 checksums
+    - `duplicatesCore.ts` - Annotation diffing, match classification, and ranking
+    - `frontmatter.ts` - Frontmatter generation and manipulation
+    - `kohlMarkers.ts` - KOHL comment marker creation, conversion, and removal
+    - `noteCore.ts` - Note content parsing, reconstruction, and frontmatter equality
+    - `pathing.ts` - Path normalization, slug generation, and Obsidian path utilities
+    - `snapshotCore.ts` - Snapshot filename generation and parsing
+    - `templateCore.ts` - Template compilation and rendering
+    - `traversal.ts` - Depth-first file tree traversal
 
 - `ui/` (**Stateful Shell**)
   Obsidian-specific UI components:
-  - Settings tab
-  - Modals
+  - Settings tab (refactored into composable sections in `ui/settings/`)
+  - Modals (`BaseModal`, `DuplicateModal`, `InteractionModal`, `ProgressModal`, `RestoreBackupModal`, `FrontmatterFieldModal`, `TemplatePreviewModal`)
   - Status bar manager
   - Suggestion components
+  - Progress and action utilities (`ui/utils/`)
 
 - `tests/`
   Mirrors the structure above, plus doubles/mocks to enforce boundaries.
@@ -452,7 +500,7 @@ Note file paths are volatile. Safe merging requires a stable identity and a know
 
 - `src/services/vault/NotePersistenceService.ts`
 - `src/lib/snapshotCore.ts`
-- `src/core/uidRules.ts`
+- `src/lib/core/uidRules.ts`
 
 ### 8.2 Lua Parser & Performance Optimization
 
@@ -480,9 +528,35 @@ Two-phase parsing strategy in `src/lib/parsing/luaParser.ts`:
 
 **Key Files**
 - `src/lib/parsing/luaParser.ts` - Parsing and fast checks
+- `src/lib/parsing/highlightExtractor.ts` - Annotation extraction from parsed Lua
 - `src/services/command/CommandManager.ts` - Integration in scan command
 
-### 8.3 IndexCoordinator & the Resilient Index
+### 8.3 MergeHandler: The 3-Way Merge Engine
+
+**Problem**
+When new KOReader highlights arrive for an existing note that the user has edited locally, we must merge without losing hand-edited content.
+
+**Solution**
+`MergeHandler` applies a **3-way merge** using `node-diff3`, treating:
+- **Base**: The last-known snapshot of the note (stored by `NotePersistenceService`)
+- **Local**: The current note content (may include user edits)
+- **Remote**: The new content generated from incoming highlights
+
+The merge preserves local edits where they don't conflict with new highlights, and formats any unresolvable conflicts for user review.
+
+**Pre-flight Checks**
+Before merging, `MergeHandler`:
+- Ensures the note has a stable `kohl-uid` via `NotePersistenceService.ensureId()`
+- Creates a timestamped backup of the original note
+- Validates that a snapshot exists for the 3-way base
+
+**Key Files**
+- `src/services/vault/MergeHandler.ts`
+- `src/lib/merge/mergeCore.ts` — Pure 3-way merge logic
+- `src/lib/merge/diffCore.ts` — Diff computation utilities
+- `src/lib/snapshotCore.ts` — Snapshot storage/retrieval
+
+### 8.4 IndexCoordinator & the Resilient Index
 
 **Problem**
 
@@ -513,73 +587,268 @@ Persistent SQLite index (`index.db`) with two primary roles:
 
 - `src/services/vault/index/IndexCoordinator.ts`
 - `src/services/vault/index/IndexDatabase.ts`
+- `src/lib/database/queryBuilders.ts` — Type-safe query builders and row mappers (used by `IndexRepository`)
+- `src/services/vault/index/IndexRepository.ts` — Consolidated data-access layer consuming `queryBuilders` and `IndexDatabase` (moved from `lib/database/` to `services/` per architectural audit)
 - `src/services/vault/ParallelIndexProcessor.ts`
 - `src/services/SqlJsManager.ts`
 
-### 8.3 ImportService: The Import Facade
+### 8.5 ImportService: The Import Facade
 
 **Problem**
 Import involves parsing, I/O, indexing, merging, and user feedback. Inlining this is unmaintainable.
 
 **Solution**
 
-`ImportService` is a Shell‑level facade that separates planning from execution:
+`ImportService` is a Shell‑level facade that separates a **pure decision kernel** from **I/O-orchestrating Shell functions**:
 
-- **Planning & Execution (Core Logic)**
-  - Implemented in `src/services/import/importPlanner.ts`.
-  - Pure functions:
-    - `planImport(...) -> ImportPlan`
-    - `executeImportPlan(plan, ...) -> Result`
-  - No direct vault mutations.
+#### Pure Decision Kernel (`lib/`-level)
 
-- **Orchestration (Shell)**
-  - Implemented in `src/services/import/ImportService.ts`.
-  - Responsibilities:
-    - Construct dependencies
-    - Run `planImport` / `executeImportPlan`
-    - Coordinate parallel execution where safe
-    - Handle progress UI and user interaction
+These functions take plain data and return plain data — no I/O, no Obsidian APIs, no side effects:
 
-### 8.4 DeviceService & Heuristic Discovery
+- **`parseLuaMetadata(luaContent, sdrPath)`** — Parses Lua content into structured `LuaMetadata`, accumulates diagnostics, and applies a title fallback from the filename.
+- **`enrichWithStatistics(meta, stats)`** — Merges KOReader statistics (reading progress, sessions) into the metadata.
+- **`determineImportAction(data, settings)`** — Synchronous decision function that examines the gathered import context (stats, match confidence, stale-location checks) and returns an `ImportPlan` — one of `CREATE`, `MERGE`, `SKIP`, `AWAIT_USER_CHOICE`, or `AWAIT_STALE_LOCATION_CONFIRM`.
+- **`shouldProcess(existing, stats, ts, md5)`** — Pure function in `lib/importDecision.ts` that determines whether an import source needs re-processing based on mtime, MD5, and annotation timestamps.
+
+#### I/O-Orchestrating Shell Functions (`services/import/`)
+
+These functions consume I/O ports injected via `PlannerIO` / `ExecutorIO` and are **not pure** — they perform async file I/O, database queries, and vault mutations.
+
+- **`planImport(initial, io, degradedScanCache)`** — Implemented in `src/services/import/importPlanner.ts`.
+  - Uses injected ports (`io.fs`, `io.index`, `io.dupFinder`, `io.settings`) to:
+    - Stat the metadata file
+    - Run duplicate detection via `DuplicateFinder`
+    - Query the index for existing import source records
+    - Check whether the source should be re-processed (`shouldProcess`)
+    - Collect missing note paths for stale index entries
+  - Delegates the final decision to the pure `determineImportAction()`.
+
+- **`executeImportPlan(plan, ctx, session, io)`** — Implemented in `src/services/import/importExecutor.ts`.
+  - Uses injected ports (`io.persistence`, `io.mergeHandler`, `io.templateManager`, `io.fs`) to:
+    - Render note body via templates (`renderNoteBody`)
+    - Create notes atomically via `NotePersistenceService.createNoteAtomically()`
+    - Merge with existing notes via `MergeHandler.handleDuplicate()`
+
+#### Orchestration (Shell) — `ImportService`
+
+`ImportService` (in `src/services/import/ImportService.ts`) wires the pipeline:
+
+- Constructs `PlannerIO` / `ExecutorIO` from its injected dependencies
+- Runs per-book pipelines through a `KeyedQueue` for serialization
+- Handles user-interaction plan kinds (`AWAIT_STALE_LOCATION_CONFIRM` via `InteractionService.confirmStaleLocation`, `AWAIT_USER_CHOICE` via `InteractionService.confirm`)
+- Coordinates parallel execution via `runPool` with bounded concurrency
+- Manages progress UI, summary notices, and automatic snapshot GC
+
+**Key Files**
+- `src/services/import/ImportService.ts` — Orchestration facade
+- `src/services/import/importPlanner.ts` — I/O-orchestrating planning function (consumes ports, calls pure kernel)
+- `src/services/import/importExecutor.ts` — I/O-orchestrating execution function (consumes ports, performs vault mutations)
+- `src/services/import/types.ts` — Shared types (`ImportPlan`, `ImportContext`, `ExecResult`, `PlannerIO`, `ExecutorIO`)
+- `src/lib/importDecision.ts` — Pure `shouldProcess` decision function
+
+### 8.6 DuplicateFinder: Resolving Book Identity
+
+**Problem**
+KOReader metadata may refer to a book that already has an existing note in the vault. We must find the best match to avoid creating duplicates.
+
+**Solution**
+`DuplicateFinder` implements a **priority-based multi-strategy** approach to match incoming KOReader books against existing vault notes:
+
+1. **Direct Filename Probe** (fastest) — Checks for expected filenames derived from title/author combinations.
+2. **Strong Identifiers** — Uses UUID, Calibre ID, ISBN, or ASIN from KOReader `doc_props` when present.
+3. **Unique MD5** — If the KOReader statistics DB reports a unique MD5 hash for the book, use it as identity.
+4. **Index Lookup** — Queries the SQLite index by normalized book key (`author::title`).
+5. **Degraded Vault Scan** (fallback) — Scans the vault with bounded timeout, matching by frontmatter or filename heuristics.
+
+Once candidates are found, `DuplicateFinder` classifies the match type:
+- `exact` — No new or modified highlights
+- `updated` — Only new highlights (no conflicts)
+- `divergent` — Both new and modified highlights (requires merge)
+
+**Key Files**
+- `src/services/vault/DuplicateFinder.ts` — Shell orchestration
+- `src/lib/duplicatesCore.ts` — Pure matching, diffing, and sorting logic
+- `src/lib/metadata/identity.ts` — Book key and identifier parsing
+
+### 8.7 CommandManager: User Command Orchestration
+
+**Problem**
+The plugin exposes many user-facing commands (import, scan, convert, reset, etc.) that each require a consistent pattern of validation, error handling, user feedback, and cancellation.
+
+**Solution**
+`CommandManager` centralizes all Obsidian command definitions and provides standardized execution patterns:
+
+- **Command Registration** — Returns `Command[]` array registered by `main.ts`
+- **Error Handling** — Uses `notifyCmd()` helper that pipes all operations through `notifyOnError` for consistent Notice display
+- **Cancellation** — Detects `AbortError` for graceful cancellation handling
+- **Preparation** — `prepareExecution()` ensures scan path availability before any command runs
+
+**Implemented Commands**
+| Command | Purpose |
+|---|---|
+| Import Highlights | Main import flow |
+| Force Re-scan and Import | Clear caches + import |
+| Scan for Highlights | Report generation without import |
+| Convert Comment Style | Batch KOHL marker conversion |
+| Clear Caches | In-memory cache invalidation |
+| Refresh Current Note | Single-file re-import |
+| Finalize Note | Remove tracking comments |
+| Cleanup Completed Books | Batch finalization |
+| Restore from Backup | Snapshot-based restore modal |
+| Full Reset | Delete index + reload plugin |
+| Re-check Capabilities | Filesystem writability probe |
+| Cleanup Orphaned Data | Stale snapshot removal |
+
+**Key Files**
+- `src/services/command/CommandManager.ts`
+
+### 8.8 TemplateManager & the Template System
+
+**Problem**
+Users need control over how highlights are formatted into Markdown notes, with support for custom templates.
+
+**Solution**
+The template system uses a compiled-template approach:
+
+1. **Built-in Templates** — Bundled as JSON (via esbuild `define`) and loaded at runtime. Includes templates like `default`, `compact`, `academic`, `power-user`, and `colorer-callout`.
+2. **Custom Templates** — User-provided `.md` files in the vault, loaded via `FileSystemService`. Frontmatter in the template file provides metadata (description).
+3. **Compilation & Caching** — Template strings are compiled to functions and cached using `CacheManager` with LRU eviction. Caches invalidate when template files are modified or deleted.
+4. **Validation** — Templates are validated before compilation; errors are reported as `TemplateFailure` with specific error messages.
+
+**Key Files**
+- `src/services/parsing/TemplateManager.ts` — Shell: loading, caching, compilation
+- `src/lib/templateCore.ts` — Core: template compilation and rendering engine
+- `templates/` — Built-in template source files
+
+### 8.9 NoteEditorService: Atomic Note Editing
+
+**Problem**
+Editing notes in Obsidian requires careful handling of concurrent modifications, parsing, and serialization.
+
+**Solution**
+`NoteEditorService` provides a safe, atomic edit-parse-write cycle:
+
+- **KeyedQueue Serialization** — All edits to the same file path are serialized via `KeyedQueue`
+- **Concurrent Modification Detection** — Checks file mtime before writing; aborts if another process modified the file
+- **Before/After Hooks** — Extensible hooks for pre-write validation and post-write side effects
+- **Fast Frontmatter Edits** — `editFrontmatter()` uses Obsidian's own `app.fileManager.processFrontMatter` for in-place YAML updates
+- **Metadata Cache Prioritization** — `extractMetadata()` and `extractUid()` prioritize the metadata cache over file I/O for performance
+
+**Key Files**
+- `src/services/parsing/NoteEditorService.ts`
+- `src/lib/noteCore.ts` — Pure content parsing and reconstruction
+
+### 8.10 VaultBookScanner: Streaming Vault Traversal
+
+**Problem**
+Scanning large vaults for book metadata requires memory-efficient iteration and consistent metadata extraction.
+
+**Solution**
+`VaultBookScanner` provides a **streaming-first** approach to vault scanning:
+
+- **Async Generator** — `scanBooks()` yields results as they're processed via `AsyncIterable<ScanItem>`, allowing memory-efficient processing
+- **Bounded Concurrency** — Uses `runPool` with optimal concurrency for parallel metadata extraction
+- **Convenience Collection** — `scanAllMetadata()` collects results into arrays for smaller datasets
+- **UID Queries** — `getAllActiveUids()` and `isUidActive()` provide efficient UID traversal without full metadata extraction
+
+**Key Files**
+- `src/services/vault/VaultBookScanner.ts`
+- `src/lib/traversal.ts` — Pure depth-first traversal
+
+### 8.11 Metadata Subsystem (`lib/metadata/`)
+
+**Problem**
+KOReader metadata comes in multiple formats (Lua doc_props, statistics DB, user-edited frontmatter). The system needs a canonical internal representation and consistent normalization.
+
+**Solution**
+The metadata subsystem provides a complete pipeline for reading, normalizing, merging, and formatting book metadata:
+
+1. **Normalization Pipeline** (`normalizer.ts`)
+   - `normalizeBookMetadata(raw)` — Converts raw Lua metadata to canonical `NormalizedMetadata`
+   - `normalizeFrontmatter(fm)` — Parses existing YAML frontmatter back to normalized form
+   - `mergeNormalizedMetadata(base, incoming)` — Field-level merge with high-water-mark logic (prevents downgrading progress/status)
+
+2. **Identity** (`identity.ts`)
+   - `buildBookKey(input)` — Creates stable `author::title` key for deduplication
+   - `parseIdentifiers(raw)` — Parses KOReader identifier strings into structured entries
+   - `getStrongIdentifiers(input)` — Extracts UUID, Calibre ID, ISBN, ASIN
+   - `isUniqueMd5(md5, count)` — Determines if an MD5 hash can serve as unique identity
+
+3. **Field Mapping** (`fieldMapping.ts`)
+   - Maps between canonical keys (`totalReadSeconds`) and friendly display keys (`Read Time`)
+   - Defines `DISPLAY_KEY_ORDER` for consistent YAML output order
+
+4. **Formatting** (`formatter.ts`)
+   - `formatForDisplay(data, opts)` — Converts normalized metadata to display-ready frontmatter with wikilinks, date formatting, duration formatting
+   - Contextual filtering (hides progress for completed books, shows streaks only for ongoing)
+
+5. **Text Utilities** (`textUtils.ts`)
+   - Shared primitives: `cleanTitle()`, `splitOnDelimiters()`, `finalizeStringList()`
+   - Ensures consistent "clean string" definitions across all input sources
+
+**Key Files**
+- `src/lib/metadata/normalizer.ts` — Canonicalization and merge
+- `src/lib/metadata/identity.ts` — Book identity and deduplication
+- `src/lib/metadata/fieldMapping.ts` — Key mappings
+- `src/lib/metadata/formatter.ts` — Display formatting
+- `src/lib/metadata/textUtils.ts` — Shared text primitives
+- `src/lib/metadata/types.ts` — `NormalizedMetadata` interface
+
+### 8.12 DeviceService & Heuristic Discovery
 
 **Problem**
 
-- KOReader `statistics.sqlite3` location varies.
+- KOReader `statistics.sqlite3` location varies across devices and OS configurations.
+- The relevant KOReader base directory may be several levels up from the SDR folder structure.
 - Full disk scans are too slow and brittle.
 
 **Solution**
 
-`DeviceService` uses the **Strategy Pattern** plus caching.
+`DeviceService` uses a **walk-up heuristic** combined with user-configurable overrides. There are no formal strategy classes — the discovery logic is straightforward and inline.
 
-- `DiscoveryStrategy`:
-  - `find(basePath): Promise<string | null>`
+#### Path Validation
 
-Implementations:
+- **`getActiveScanPath()`** — Returns the user-configured `koreaderScanPath` if it exists and is a directory (`_validateScanPath()`). No walk-up or discovery; just a direct stat check.
 
-1. **ExplicitPathStrategy**
-   - Validates a user‑provided override path.
-   - Always checked first.
+#### Stats Database Discovery
 
-2. **WalkUpHeuristicStrategy**
-   - Starts from the configured KOReader Highlights folder.
-   - Walks up a bounded number of parents.
-   - Checks for known marker directories (e.g. `.adds`, `koreader`).
-   - Probes known relative paths for `statistics.sqlite3`.
+- **`getStatsDbPath()`** — Two-stage resolution:
+  1. If `statsDbPathOverride` is configured and exists, return it immediately.
+  2. Otherwise, run the walk-up heuristic via `findStatsDatabase(scanPath)`.
 
-**Orchestration & Caching (simplified)**
+#### Walk-Up Heuristic — `findStatsDatabase(scanPath)`
+
+Starts from the configured scan path and walks up at most 5 parent directories. At each level:
+1. Checks for known KOReader marker directories (`.adds` for Kobo, `koreader` for generic devices).
+2. If found, probes the known relative DB paths:
+   - `.adds/koreader/settings/statistics.sqlite3`
+   - `koreader/settings/statistics.sqlite3`
+3. Stops at the filesystem root.
+
+#### Quick Validation — `validateScanPath(scanPath)`
+
+Returns lightweight signals without committing to full discovery:
+- `valid` — The path exists as a directory AND either a stats DB or SDR folders were found
+- `statsDbPath` — Result of `findStatsDatabase`
+- `hasSdrFolders` — Bounded recursive check for any `.sdr` directories (max 100 entries, depth ≤ 2)
+
+#### Caching
+
+The `DeviceService` does **not** cache the stats DB path itself (no `cachedDbPath` field). Instead:
+- The `ConcurrentDatabase` instance is memoized via `asyncLazy` — the DB is loaded into memory once and reused.
+- `findSdrDirectoriesWithMetadata()` is memoized via `memoizeAsync` using the scan path as key.
+- Named caches (`device.sdr.dirPromise`, `device.sdr.metaName`, `device.stats.derived`) are created through `CacheManager` and cleared on settings changes or explicit `clearCache()` calls.
 
 ```ts
 async getStatsDbPath(): Promise<string | null> {
-    if (this.cachedDbPath !== undefined) return this.cachedDbPath;
+    const scanPath = await this._validateScanPath();
+    if (!scanPath) return null;
 
-    const explicitPath = await this.explicitPathStrategy.find(this.settings.statsDbPathOverride);
-    if (explicitPath) return this.cachedDbPath = explicitPath;
-
-    const scanPath = await this.getActiveScanPath();
-    const heuristicPath = await this.walkUpStrategy.find(scanPath);
-    if (heuristicPath) return this.cachedDbPath = heuristicPath;
-
-    return this.cachedDbPath = null; // cache failures to avoid repeated scans
+    const override = this.settings.statsDbPathOverride?.trim();
+    if (override) {
+      return (await this.fs.nodeFileExists(override)) ? override : null;
+    }
+    return this.findStatsDatabase(scanPath);
 }
 ```
 
@@ -595,6 +864,7 @@ Centralized under `src/lib/cache/` and exposed through `index.ts`.
   - DI-managed.
   - Creates and tracks caches by name/namespace.
   - Provides clear/cleanup operations (including pattern matching).
+  - Depends on the `Logger` interface from `lib/core/Logger.ts` — not on the concrete `LoggingService`. The DI container injects a scoped logger at registration time.
 
 - **SimpleCache**
   - `Map`-based generic cache.

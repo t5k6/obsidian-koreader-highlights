@@ -184,7 +184,7 @@ const CoercedNumber = z.preprocess((val) => {
     const n = Number(val);
     return Number.isNaN(n) ? undefined : n;
   }
-  return undefined;
+  return;
 }, z.number().optional());
 
 const CaseInsensitiveTransform = (obj: unknown) => {
@@ -360,11 +360,10 @@ function normalizeAnnotations(rawList: unknown): Annotation[] {
 }
 
 /**
- * KOReader keeps the same highlights in `annotations` and in the legacy
- * page-keyed `highlight` table. Merging both without deduping duplicates every
- * entry. Stable span identity is pos0 + pos1 (XPointers).
+ * Stable string key for any position shape (string, PositionObject, or other).
+ * Exported so formatting utilities can hash coordinates consistently.
  */
-function positionKey(pos: unknown): string {
+export function positionKey(pos: unknown): string {
   if (pos == null) return "";
   if (typeof pos === "string") return pos;
   if (typeof pos === "object" && pos !== null && "x" in pos && "y" in pos) {

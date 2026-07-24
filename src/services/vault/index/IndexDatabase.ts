@@ -1,6 +1,7 @@
 import type { Database } from "sql.js";
 import { ConcurrentDatabase } from "src/lib/concurrency/ConcurrentDatabase";
-import { isErr } from "src/lib/core/result";
+import { isErr, ok } from "src/lib/core/result";
+import type { AppResult } from "src/lib/errors/types";
 import type { FileSystemService } from "src/services/FileSystemService";
 import type { LoggingService } from "src/services/LoggingService";
 import type { SqlJsManager } from "src/services/SqlJsManager";
@@ -73,6 +74,16 @@ export class IndexDatabase {
     return this.rebuildStatus.phase === "rebuilding";
   }
 
+  /**
+   * Register a rebuild promise and its abort controller with IndexDatabase.
+   * This wires the coordination primitives so that whenRebuildComplete() and
+   * cancelRebuild() actually work.
+   */
+  public trackRebuild(promise: Promise<void>, controller: AbortController): void {
+    this.rebuildP = promise;
+    this.rebuildAbortController = controller;
+  }
+
   public async whenRebuildComplete(): Promise<void> {
     if (this.state !== "in_memory") return;
     await this.rebuildP?.catch(() => {});
@@ -100,16 +111,24 @@ export class IndexDatabase {
     }
   }
 
-  public async flush(): Promise<void> {
-    if (this.state === "persistent") {
-      await this.sql.persistDatabase(this.dbPath).catch((e) => {
-        this.log.warn("Persisting index failed", e);
-      });
+  public async flush(): Promise<AppResult<void>> {
+    if (this.state !== "persistent") return ok(void 0);
+    const result = await this.sql.persistDatabase(this.dbPath);
+    if (isErr(result)) {
+      this.log.error("Persisting index failed", result.error);
     }
+    return result;
   }
 
   public async dispose(): Promise<void> {
-    await this.flush();
+    const flushResult = await this.flush();
+    if (isErr(flushResult)) {
+      this.log.error(
+        "IndexDatabase disposal: persistence failed. Database will NOT be closed to preserve in-memory state.",
+        flushResult.error,
+      );
+      return;
+    }
     this.sql.closeDatabase(this.dbPath);
   }
 
@@ -126,7 +145,10 @@ export class IndexDatabase {
       migrateDb(mem, this.log);
       this.state = "in_memory";
       this.concurrent = new ConcurrentDatabase(async () => this.idxDb!);
-      this.setRebuildStatus({ phase: "rebuilding" });
+      // NOTE: Caller must start a rebuild explicitly (via startBackgroundRebuild).
+      // Setting phase to "idle" rather than "rebuilding" prevents permanent
+      // stranding if no rebuild is started.
+      this.setRebuildStatus({ phase: "idle" });
     } catch (e) {
       this.log.error("Fallback failed", e);
       this.state = "unavailable";

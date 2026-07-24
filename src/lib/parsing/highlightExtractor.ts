@@ -1,9 +1,8 @@
-import type { SimpleCache } from "src/lib/cache";
 import { sha1Hex } from "src/lib/core/crypto";
 import { safeParse } from "src/lib/core/objectUtils";
 import { ANY_KOHL_MARKER_PATTERN_SRC } from "src/lib/kohlMarkers";
 import { stripHtml } from "src/lib/strings/stringUtils";
-import type { Annotation, CommentStyle, PositionObject } from "src/types";
+import type { Annotation, Cache, CommentStyle, PositionObject } from "src/types";
 
 // Infer style from a matched marker block.
 function inferStyleFromBlock(block: string): "html" | "md" {
@@ -59,7 +58,7 @@ function splitTextAndNote(block: string): { text: string; note?: string } {
 export function extractHighlightsWithStyle(
   content: string,
   preferredStyle: CommentStyle,
-  options?: { cache?: SimpleCache<string, ScanResult> },
+  options?: { cache?: Cache<string, ScanResult> },
 ): {
   annotations: Annotation[];
   usedStyle: CommentStyle | null;
@@ -95,14 +94,13 @@ export function extractHighlightsWithStyle(
     };
   }
 
+  // Only look at markers of the chosen style so boundaries are correct.
+  const styleMarkers = allMarkers.filter((m) => m.style === usedStyle);
   const annotations: Annotation[] = [];
   let skippedCount = 0;
 
-  for (let i = 0; i < allMarkers.length; i++) {
-    const m = allMarkers[i];
-
-    if (m.style !== usedStyle) continue;
-
+  for (let i = 0; i < styleMarkers.length; i++) {
+    const m = styleMarkers[i];
     const meta = safeParse<KohlMetadata & Record<string, any>>(m.json) as any;
     if (!meta || !meta.id) {
       skippedCount++;
@@ -110,11 +108,9 @@ export function extractHighlightsWithStyle(
     }
 
     const startPos = m.end;
-    const endPos = i + 1 < allMarkers.length ? allMarkers[i + 1].index : content.length;
+    const endPos = i + 1 < styleMarkers.length ? styleMarkers[i + 1].index : content.length;
 
     let visibleText = content.slice(startPos, endPos).trim();
-    // For HTML-style markers, strip HTML tags to get back to raw text
-    // This ensures the parsed text matches what was used to compute the ID
     if (usedStyle === "html") {
       visibleText = stripHtml(visibleText);
     }
@@ -144,7 +140,7 @@ export function extractHighlightsWithStyle(
  */
 export function extractHighlightsAuto(
   content: string,
-  options?: { cache?: SimpleCache<string, ScanResult> },
+  options?: { cache?: Cache<string, ScanResult> },
 ): {
   annotations: Annotation[];
   usedStyle: CommentStyle | null;
@@ -186,7 +182,7 @@ type ScanResult = { markers: Marker[]; styles: Set<Style> };
 
 export function scanAllCached(
   content: string,
-  options?: { cache?: SimpleCache<string, ScanResult> },
+  options?: { cache?: Cache<string, ScanResult> },
 ): ScanResult {
   const cache = options?.cache;
   const key =

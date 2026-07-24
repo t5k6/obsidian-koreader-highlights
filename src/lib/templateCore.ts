@@ -132,7 +132,7 @@ export function validateTemplate(template: string): TemplateValidationResult {
 }
 
 function normalizeKohlColor(raw?: string): string | undefined {
-  if (!raw) return undefined;
+  if (!raw) return;
   const n = raw.trim().toLowerCase();
   if (n === "grey") return "gray";
   const PALETTE = new Set([

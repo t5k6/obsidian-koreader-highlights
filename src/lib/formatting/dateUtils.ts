@@ -4,45 +4,44 @@ import type { ParseFailure } from "../errors/types";
 
 const MASK_CACHE = new SimpleCache<string, (d: Date) => string>(64);
 
-function compileMask(mask: string): (date: Date) => string {
-  const useLoose = !mask.includes("{");
-  return (date) => {
-    let output = mask
-      .replace(/\{YYYY\}/g, String(date.getFullYear()))
-      .replace(/\{MM\}/g, String(date.getMonth() + 1).padStart(2, "0"))
-      .replace(/\{DD\}/g, String(date.getDate()).padStart(2, "0"))
-      .replace(/\{HH\}/g, String(date.getHours()).padStart(2, "0"))
-      .replace(/\{mm\}/g, String(date.getMinutes()).padStart(2, "0"))
-      .replace(/\{ss\}/g, String(date.getSeconds()).padStart(2, "0"));
+/** Clears the internal date-mask formatter cache. Safe to call in tests. */
+export function clearMaskCache(): void {
+  MASK_CACHE.clear();
+}
 
-    if (useLoose) {
-      output = output
-        .replace(/YYYY/g, String(date.getFullYear()))
-        .replace(/MM/g, String(date.getMonth() + 1).padStart(2, "0"))
-        .replace(/DD/g, String(date.getDate()).padStart(2, "0"))
-        .replace(/HH/g, String(date.getHours()).padStart(2, "0"))
-        .replace(/mm/g, String(date.getMinutes()).padStart(2, "0"))
-        .replace(/ss/g, String(date.getSeconds()).padStart(2, "0"));
-    }
+function compileMask(mask: string): (date: Date) => string {
+  const values = (date: Date) => ({
+    YYYY: String(date.getFullYear()),
+    MM: String(date.getMonth() + 1).padStart(2, "0"),
+    DD: String(date.getDate()).padStart(2, "0"),
+    HH: String(date.getHours()).padStart(2, "0"),
+    mm: String(date.getMinutes()).padStart(2, "0"),
+    ss: String(date.getSeconds()).padStart(2, "0"),
+  });
+
+  return (date) => {
+    const v = values(date);
+    // 1. Strict braced tokens
+    let output = mask.replace(
+      /\{(\w+)\}/g,
+      (_, token) => v[token as keyof typeof v] ?? `{${token}}`,
+    );
+    // 2. Loose bare tokens (process longest first to avoid partial matches)
+    output = output
+      .replace(/YYYY/g, v.YYYY)
+      .replace(/MM/g, v.MM)
+      .replace(/DD/g, v.DD)
+      .replace(/HH/g, v.HH)
+      .replace(/mm/g, v.mm)
+      .replace(/ss/g, v.ss);
     return output;
   };
 }
 
 function isValidCustomFormat(format: string): boolean {
-  const tokenRegex = /\{([^}]+)\}/g;
-  let match = tokenRegex.exec(format);
-  while (match !== null) {
+  for (const match of format.matchAll(/\{([^}]+)\}/g)) {
     const token = match[1];
-    if (
-      token !== "YYYY" &&
-      token !== "MM" &&
-      token !== "DD" &&
-      token !== "HH" &&
-      token !== "mm" &&
-      token !== "ss"
-    )
-      return false;
-    match = tokenRegex.exec(format);
+    if (!["YYYY", "MM", "DD", "HH", "mm", "ss"].includes(token)) return false;
   }
   return true;
 }
@@ -75,107 +74,76 @@ function _coerceToDate(input: string | number | Date): Date {
   return new Date(input);
 }
 
-/**
- * Primary date formatter.
- * - No format: stable en-US short date (existing behavior)
- * - format = 'locale': user's system locale
- * - format = 'daily-note': [[YYYY-MM-DD]]
- * - format = custom mask supporting tokens YYYY, MM, DD
- */
-export function formatDate(
+interface DateFormatOutcome {
+  value: string;
+  error?: ParseFailure;
+}
+
+function formatDateCore(
   dateInput: string | number | Date,
   format?: "locale" | "daily-note" | string,
-): string {
+): DateFormatOutcome {
   const date = _coerceToDate(dateInput);
   if (Number.isNaN(date.getTime())) {
-    return "";
+    return { value: "", error: { kind: "DateParseError", input: String(dateInput) } };
   }
 
   if (!format) {
-    // Backward-compatible default: en-US
     const r = toLocaleDateSafe(date, "en-US");
-    return r.ok ? r.value : "";
+    return r.ok ? { value: r.value } : { value: "", error: r.error };
   }
 
   if (format === "locale") {
     const r = toLocaleDateSafe(date, undefined);
-    return r.ok ? r.value : "";
+    return r.ok ? { value: r.value } : { value: "", error: r.error };
   }
 
   if (format === "daily-note") {
     const y = String(date.getFullYear());
     const m = String(date.getMonth() + 1).padStart(2, "0");
     const d = String(date.getDate()).padStart(2, "0");
-    return `[[${y}-${m}-${d}]]`;
+    return { value: `[[${y}-${m}-${d}]]` };
   }
 
-  // Custom mask
   if (!isValidCustomFormat(format)) {
-    return "";
+    return { value: "", error: { kind: "DateParseError", input: format } };
   }
+
   let fn = MASK_CACHE.get(format);
   if (!fn) {
     fn = compileMask(format);
     MASK_CACHE.set(format, fn);
   }
-  return fn(date);
+  return { value: fn(date) };
 }
 
-/**
- * Pure variant that returns a Result for callers that want structured errors.
- */
+/** Primary date formatter. */
+export function formatDate(
+  dateInput: string | number | Date,
+  format?: "locale" | "daily-note" | string,
+): string {
+  return formatDateCore(dateInput, format).value;
+}
+
+/** Pure variant that returns a Result for callers that want structured errors. */
 export function formatDateResult(
   dateInput: string | number | Date,
   format?: "locale" | "daily-note" | string,
 ): Result<string, ParseFailure> {
-  const date = _coerceToDate(dateInput);
-  if (Number.isNaN(date.getTime())) {
-    return err({ kind: "DateParseError", input: String(dateInput) });
-  }
-
-  if (!format) {
-    return toLocaleDateSafe(date, "en-US");
-  }
-  if (format === "locale") {
-    return toLocaleDateSafe(date, undefined);
-  }
-  if (format === "daily-note") {
-    const y = String(date.getFullYear());
-    const m = String(date.getMonth() + 1).padStart(2, "0");
-    const d = String(date.getDate()).padStart(2, "0");
-    return ok(`[[${y}-${m}-${d}]]`);
-  }
-  if (format !== "locale" && format !== "daily-note") {
-    if (!isValidCustomFormat(format)) {
-      return err({ kind: "DateParseError", input: format });
-    }
-    let fn = MASK_CACHE.get(format);
-    if (!fn) {
-      fn = compileMask(format);
-      MASK_CACHE.set(format, fn);
-    }
-    return ok(fn(date));
-  }
-  return err({ kind: "DateParseError", input: format });
+  const { value, error } = formatDateCore(dateInput, format);
+  return error ? err(error) : ok(value);
 }
 
-/**
- * Returns current date (or provided date) in YYYY-MM-DD format for daily notes/filenames.
- * @param date Optional Date (defaults to now)
- */
+/** Returns current date (or provided date) in local YYYY-MM-DD format. */
 export function formatDateForDailyNote(date: Date = new Date()): string {
-  // ISO 8601 date prefix, stable and timezone-safe for filenames
-  return date.toISOString().slice(0, 10);
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
-/**
- * Returns a detailed, filesystem-safe timestamp (e.g., 2025-08-19T05-37-12-345Z).
- * Useful for versioned filenames and logs.
- * @param date Optional Date (defaults to now)
- */
+/** Filesystem-safe UTC timestamp derived from ISO-8601. */
 export function formatDateForTimestamp(date: Date = new Date()): string {
-  // Format: YYYY-MM-DDTHH-mm-ss-sssZ (filesystem-safe, derived from ISO 8601)
-  // We replace colon and dot which are problematic on some filesystems.
   return date.toISOString().replace(/[:.]/g, "-");
 }
 
@@ -189,56 +157,25 @@ export function formatUnixTimestamp(timestamp: number): string {
   return r.ok ? r.value : "";
 }
 
-/**
- * Formats a duration in seconds as a compact "Xh Ym Zs" style string.
- * Rules:
- * - No leading 0h.
- * - No trailing 0s when hours or minutes are present.
- * - If only seconds exist, show "Xs".
- * - If everything is zero, show "0s".
- */
 export function formatDurationHms(totalSeconds: number): string {
-  if (totalSeconds < 0) totalSeconds = 0;
-
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = Math.floor(totalSeconds % 60);
+  const sec = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(sec / 3600);
+  const minutes = Math.floor((sec % 3600) / 60);
+  const seconds = sec % 60;
 
   const parts: string[] = [];
-
-  if (hours > 0) {
-    parts.push(`${hours}h`);
-  }
-  if (minutes > 0) {
-    parts.push(`${minutes}m`);
-  }
-  if (seconds > 0 || parts.length === 0) {
-    // Include seconds if non-zero, or if there are no hours/minutes (pure seconds/zero case)
-    parts.push(`${seconds}s`);
-  }
-
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0) parts.push(`${minutes}m`);
+  if (seconds > 0 || parts.length === 0) parts.push(`${seconds}s`);
   return parts.join(" ");
 }
 
-/**
- * Formats a short duration in seconds as:
- * - "Xs" if < 60 seconds
- * - "Xm Ys" if ≥ 60 seconds
- */
 export function formatShortDuration(totalSeconds: number): string {
-  if (totalSeconds < 0) totalSeconds = 0;
-
-  const sec = Math.floor(totalSeconds);
-  if (sec < 60) {
-    return `${sec}s`;
-  }
+  const sec = Math.max(0, Math.floor(totalSeconds));
+  if (sec < 60) return `${sec}s`;
 
   const minutes = Math.floor(sec / 60);
   const seconds = sec % 60;
-
-  if (seconds === 0) {
-    return `${minutes}m`;
-  }
-
+  if (seconds === 0) return `${minutes}m`;
   return `${minutes}m ${seconds}s`;
 }

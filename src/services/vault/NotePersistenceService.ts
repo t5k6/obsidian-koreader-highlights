@@ -1,11 +1,5 @@
 import type { App, TFile } from "obsidian";
 import {
-  extractUidFromFrontmatter,
-  generateUid as genUid,
-  updateUidFrontmatter,
-  validateUid,
-} from "src/core/uidRules";
-import {
   backupGroupKey,
   getBackupPathHash,
   type ParsedBackupFilename,
@@ -14,6 +8,12 @@ import {
 import { getOptimalConcurrency, KeyedQueue, runPool } from "src/lib/concurrency";
 import { sha1Hex } from "src/lib/core/crypto";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
+import {
+  extractUidFromFrontmatter,
+  generateUid as genUid,
+  updateUidFrontmatter,
+  validateUid,
+} from "src/lib/core/uidRules";
 import { toFailure } from "src/lib/errors/mapper";
 import { type AppFailure, type AppResult, isAppFailure } from "src/lib/errors/types";
 import { Pathing } from "src/lib/pathing";

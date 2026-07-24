@@ -1,14 +1,18 @@
 import type { TFile } from "obsidian";
-import { throwIfAborted } from "src/lib/concurrency/cancellation";
 import { isErr, ok, type Result } from "src/lib/core/result";
 import { timed } from "src/lib/core/timing";
-import { IndexRepository } from "src/lib/database/indexRepository";
 import type { ParseFailure } from "src/lib/errors/types";
+import { shouldProcess } from "src/lib/importDecision";
 import { buildBookKey } from "src/lib/metadata/identity";
 import type { Diagnostic } from "src/lib/parsing/luaParser";
 import { parse as parseMetadata } from "src/lib/parsing/luaParser";
 import { Pathing } from "src/lib/pathing";
-import type { DuplicateMatch, DuplicateScanResult, LuaMetadata } from "src/types";
+import type {
+  BookStatisticsBundle,
+  DuplicateMatch,
+  DuplicateScanResult,
+  LuaMetadata,
+} from "src/types";
 import type { ImportContext, ImportPlan, PlannerIO } from "./types";
 
 type GatheredImportData = {
@@ -27,12 +31,6 @@ export type EnrichedImportContext = ImportContext & {
   luaMetadata: LuaMetadata;
   latestTs: string | null;
 };
-
-/**
- * Pure pre-flight function that parses lua content and enriches context with metadata.
- * Returns Result with success or ParseFailure.
- */
-import type { BookStatisticsBundle } from "src/types";
 
 /**
  * Pure function to parse Lua content and return metadata with diagnostics.
@@ -86,88 +84,50 @@ export function enrichWithStatistics(
   };
 }
 
-export function preFlight(
-  initialCtx: ImportContext,
-  luaContent: string,
-  stats: BookStatisticsBundle | null,
-  opts?: { signal?: AbortSignal },
-): Result<
-  { ctx: EnrichedImportContext; diagnostics: Diagnostic[]; bookKey: string },
-  ParseFailure
-> {
-  throwIfAborted(opts?.signal);
-
-  // Parse metadata (pure function)
-  const parseResult = parseLuaMetadata(luaContent, initialCtx.sdrPath);
-  if (isErr(parseResult)) {
-    return parseResult;
-  }
-
-  const { meta, diagnostics } = parseResult.value;
-
-  // Enrich with statistics (pure function)
-  const luaMetadata = enrichWithStatistics(meta, stats);
-
-  const ctx: EnrichedImportContext = {
-    ...initialCtx,
-    luaMetadata,
-    latestTs:
-      meta.annotations?.reduce<string | null>(
-        (acc: string | null, a: { datetime: string }) =>
-          !acc || a.datetime > acc ? a.datetime : acc,
-        null,
-      ) ?? null,
-  };
-
-  const bookKey = buildBookKey(ctx.luaMetadata.docProps);
-
-  return ok({ ctx, diagnostics, bookKey });
-}
-
 /**
  * Pure function to determine import plan from gathered data.
  */
 function determineImportAction(
   data: GatheredImportData,
   settings: PlannerIO["settings"],
-): Promise<{
+): {
   plan: ImportPlan;
   diagnostics: Diagnostic[];
   indexCleanupPaths?: string[];
-}> {
+} {
   const diagnostics: Diagnostic[] = [];
 
   if (!data.stats) {
-    return Promise.resolve({
+    return {
       plan: { kind: "SKIP", reason: "NO_ANNOTATIONS" },
       diagnostics,
-    });
+    };
   }
 
   if (data.reasonToSkip === "unchanged") {
-    return Promise.resolve({
+    return {
       plan: { kind: "SKIP", reason: "UNCHANGED" },
       diagnostics,
-    });
+    };
   }
 
   if (data.reasonToSkip === "unchanged-but-missing-note") {
-    return Promise.resolve({
+    return {
       plan: { kind: "CREATE" },
       diagnostics,
       indexCleanupPaths: data.missingNotePaths,
-    });
+    };
   }
 
   if (data.confidence === "partial") {
-    return Promise.resolve({
+    return {
       plan: {
         kind: "AWAIT_USER_CHOICE",
         title: data.luaMetadata!.docProps.title || "Unknown",
         existingPath: data.match?.file.path ?? null,
       },
       diagnostics,
-    });
+    };
   }
 
   const currentFolder = Pathing.toVaultPath(settings.highlightsFolder);
@@ -177,34 +137,34 @@ function determineImportAction(
     currentFolder === "" ? isDirectlyInRoot : matchPath.startsWith(`${currentFolder}/`);
 
   if (data.match && !inHighlightsFolder) {
-    return Promise.resolve({
+    return {
       plan: { kind: "AWAIT_STALE_LOCATION_CONFIRM", match: data.match },
       diagnostics,
-    });
+    };
   }
 
   if (data.match) {
     // Skip exact matches - no import needed
     if (data.match.matchType === "exact") {
-      return Promise.resolve({
+      return {
         plan: { kind: "SKIP", reason: "UNCHANGED" },
         diagnostics,
-      });
+      };
     }
-    return Promise.resolve({
+    return {
       plan: { kind: "MERGE", match: data.match },
       diagnostics,
-    });
+    };
   }
 
   if (!data.luaMetadata || !data.luaMetadata.annotations?.length) {
-    return Promise.resolve({
+    return {
       plan: { kind: "SKIP", reason: "NO_ANNOTATIONS" },
       diagnostics,
-    });
+    };
   }
 
-  return Promise.resolve({ plan: { kind: "CREATE" }, diagnostics });
+  return { plan: { kind: "CREATE" }, diagnostics };
 }
 
 async function collectMissingTargets(
@@ -295,14 +255,14 @@ export async function planImport(
 
   if (!ctx.forceReimport && ctx.stats) {
     const existingSource = await io.index.getImportSource(ctx.metadataPath);
-    const shouldProcess = IndexRepository.shouldProcess(
+    const shouldProcessResult = shouldProcess(
       existingSource,
       { mtime: ctx.stats.mtimeMs, size: ctx.stats.size },
       ctx.latestTs,
       ctx.luaMetadata.md5 ?? null,
     );
 
-    if (!shouldProcess) {
+    if (!shouldProcessResult) {
       const key = buildBookKey(ctx.luaMetadata.docProps);
       const targetPaths = await io.index.findExistingBookFiles(key);
       const { missingPaths, diagnostics: missingTargetDiagnostics } = await collectMissingTargets(
@@ -321,7 +281,7 @@ export async function planImport(
     plan,
     diagnostics: decisionDiagnostics,
     indexCleanupPaths,
-  } = await determineImportAction(
+  } = determineImportAction(
     {
       stats: ctx.stats,
       luaMetadata: ctx.luaMetadata,

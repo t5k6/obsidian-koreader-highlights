@@ -3,7 +3,7 @@ import { formatDateResult } from "../formatting";
 import { formatDurationHms, formatShortDuration } from "../formatting/dateUtils";
 import { Pathing } from "../pathing";
 import { splitAndTrim, stripHtml } from "../strings/stringUtils";
-import { DISPLAY_KEY_ORDER, toFriendlyFieldKey } from "./fieldMapping";
+import { DISPLAY_KEY_ORDER, normalizeFieldKey, toFriendlyFieldKey } from "./fieldMapping";
 import type { NormalizedMetadata } from "./types";
 
 /**
@@ -93,14 +93,14 @@ const FIELD_FORMATTERS: Record<keyof FrontmatterData, FieldFormatter | undefined
   sessionCount: undefined, // Simple integer, pass through
   readingStreak: (rawValue) => {
     const n = Number(rawValue);
-    if (!Number.isFinite(n) || n <= 0) return undefined;
+    if (!Number.isFinite(n) || n <= 0) return;
     return n === 1 ? "1 day" : `${n} days`;
   },
   avgSessionDuration: (rawValue) => {
     if (typeof rawValue === "number" && rawValue > 0) {
       return formatShortDuration(rawValue);
     }
-    return undefined;
+    return;
   },
   // Other fields: undefined for pass-through
   title: undefined,
@@ -165,7 +165,9 @@ export function formatForDisplay(
   data: NormalizedMetadata,
   opts: FrontmatterSettings,
 ): FrontmatterData {
-  const disabledFields = new Set(opts.disabledFields.map((f) => f.toLowerCase()));
+  const disabledFields = new Set(
+    opts.disabledFields.map((f) => normalizeFieldKey(f).toLowerCase()),
+  );
 
   const result: Partial<FrontmatterData> = {};
   const processedKeys = new Set<string>();
@@ -209,7 +211,7 @@ export function formatForDisplay(
   const processField = (key: string, rawValue: unknown) => {
     const canonicalKey = key as keyof FrontmatterData;
 
-    if (disabledFields.has(key)) return;
+    if (disabledFields.has(key.toLowerCase())) return;
     if (processedKeys.has(key)) return;
 
     // Skip internal metadata fields that should not appear in frontmatter

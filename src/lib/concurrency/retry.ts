@@ -1,4 +1,4 @@
-import type { Vault } from "obsidian";
+import type { FileAdapter } from "src/lib/core/FileAdapter";
 import { getFsCode } from "src/lib/errors/mapper";
 import { abortError, sleep } from "./cancellation";
 
@@ -79,7 +79,7 @@ export async function withFsRetry<T>(fn: () => Promise<T>, opts?: RetryOptions):
 
 // Convenience wrappers with sensible defaults, overridable via opts.
 export async function renameWithRetry(
-  adapter: Vault["adapter"],
+  adapter: FileAdapter,
   from: string,
   to: string,
   opts?: RetryOptions,
@@ -88,7 +88,7 @@ export async function renameWithRetry(
 }
 
 export async function removeWithRetry(
-  adapter: Vault["adapter"],
+  adapter: FileAdapter,
   target: string,
   opts?: RetryOptions,
 ): Promise<void> {
@@ -103,7 +103,7 @@ export async function removeWithRetry(
 }
 
 export async function writeBinaryWithRetry(
-  adapter: Vault["adapter"],
+  adapter: FileAdapter,
   to: string,
   data: ArrayBuffer,
   opts?: RetryOptions,
@@ -112,7 +112,7 @@ export async function writeBinaryWithRetry(
 }
 
 export async function readWithRetry(
-  adapter: Vault["adapter"],
+  adapter: FileAdapter,
   from: string,
   opts?: RetryOptions,
 ): Promise<ArrayBuffer> {

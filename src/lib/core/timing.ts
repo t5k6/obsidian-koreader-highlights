@@ -12,22 +12,22 @@
  * @returns The result of the wrapped function
  */
 export async function timed<T>(
-	name: string,
-	fn: () => Promise<T>,
-	diagnostics?: Array<{ severity: string; message: string }>,
+  name: string,
+  fn: () => Promise<T>,
+  diagnostics?: Array<{ severity: string; message: string }>,
 ): Promise<T> {
-	const t0 = performance?.now?.() ?? Date.now();
-	const out = await fn();
-	const t1 = performance?.now?.() ?? Date.now();
+  const t0 = performance?.now?.() ?? Date.now();
+  const out = await fn();
+  const t1 = performance?.now?.() ?? Date.now();
 
-	const message = `[${name}] ${(t1 - t0).toFixed(1)}ms`;
+  const message = `[${name}] ${(t1 - t0).toFixed(1)}ms`;
 
-	if (diagnostics) {
-		diagnostics.push({
-			severity: "info",
-			message,
-		});
-	}
+  if (diagnostics) {
+    diagnostics.push({
+      severity: "info",
+      message,
+    });
+  }
 
-	return out;
+  return out;
 }

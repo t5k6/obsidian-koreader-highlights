@@ -21,7 +21,7 @@ export function normalizedToFrontmatter(normalized: NormalizedMetadata): Frontma
 
   // Convert progress to string percentage
   if (typeof result.progress === "number") {
-    result.progress = `${Math.round(result.progress * 100)}%`;
+    result.progress = `${Math.round(result.progress)}%`;
   }
 
   // Convert timestamps to formatted dates

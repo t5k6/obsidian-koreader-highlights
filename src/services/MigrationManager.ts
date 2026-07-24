@@ -1,19 +1,19 @@
 import { type App, Notice, type Plugin, parseYaml, type TFile } from "obsidian";
-import { extractUidFromFrontmatter } from "src/core/uidRules";
 import { parseBackupFilename } from "src/lib/backupCore";
 import { getOptimalConcurrency, runPool } from "src/lib/concurrency";
 import { isErr } from "src/lib/core/result";
+import { extractUidFromFrontmatter } from "src/lib/core/uidRules";
 import { formatDateForTimestamp } from "src/lib/formatting";
 import { parseFrontmatter } from "src/lib/frontmatter";
 import { Pathing } from "src/lib/pathing";
 import type { FileSystemService } from "src/services/FileSystemService";
 import type { LoggingService } from "src/services/LoggingService";
+import { withProgress } from "src/services/ui/progress";
 import type { IndexCoordinator } from "src/services/vault/index/IndexCoordinator";
 import type { NotePersistenceService } from "src/services/vault/NotePersistenceService";
 import type { KoreaderHighlightImporterSettings, PluginData } from "src/types";
-import { withProgress } from "src/ui/utils/progress";
+import { normalizeSettings } from "../lib/core/settingsSchema";
 import type { PluginDataStore } from "./PluginDataStore";
-import { normalizeSettings } from "./settingsSchema";
 
 type TickFn = ((message?: string) => void) & {
   setStatus: (message: string) => void;
@@ -180,8 +180,15 @@ export class MigrationManager {
               appliedMigrations: [...updatedData.appliedMigrations, id],
               lastPluginMigratedTo: this.pluginVersion ?? updatedData.lastPluginMigratedTo,
             };
-            await dataStore.save(finalData);
-            this.log.info(`Deferred migration complete and persisted: ${id}`);
+            const saveRes = await dataStore.save(finalData);
+            if (isErr(saveRes)) {
+              this.log.error(
+                `Deferred migration complete but failed to persist: ${id}`,
+                saveRes.error,
+              );
+            } else {
+              this.log.info(`Deferred migration complete and persisted: ${id}`);
+            }
           },
         );
       } catch (e) {
@@ -480,7 +487,13 @@ export class MigrationManager {
       if (!legacyRaw || Object.keys(legacyRaw).length === 0) return;
 
       this.log.info("Migrating legacy settings to new data store.");
-      await dataStore.updateSettings((current) => normalizeSettings({ ...current, ...legacyRaw }));
+      const updateRes = await dataStore.updateSettings((current) =>
+        normalizeSettings({ ...current, ...legacyRaw }),
+      );
+      if (isErr(updateRes)) {
+        this.log.warn("Legacy settings migration failed during save", updateRes.error);
+        return;
+      }
       await plugin.saveData(null as any);
       this.log.info("Legacy settings migration complete.");
     } catch (e) {

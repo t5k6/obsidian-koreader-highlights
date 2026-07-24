@@ -1,14 +1,15 @@
 import type { Database } from "sql.js";
 import type { ConcurrentDatabase } from "src/lib/concurrency/ConcurrentDatabase";
-import type { IndexDatabase } from "src/services/vault/index/IndexDatabase";
 import {
   executeTyped,
   executeWrite,
   QueryBuilders,
   RowMappers,
-} from "src/services/vault/index/schema";
-import { formatError } from "../errors/types";
-import type { BookRow, ImportSourceRow } from "./types";
+} from "src/lib/database/queryBuilders";
+import type { BookRow, ImportSourceRow } from "src/lib/database/types";
+import { formatError } from "src/lib/errors/types";
+import { shouldProcess as shouldProcessSource } from "src/lib/importDecision";
+import type { IndexDatabase } from "src/services/vault/index/IndexDatabase";
 
 /**
  * Consolidated Data Access Layer for index.db.
@@ -391,6 +392,7 @@ export class IndexRepository {
 
   /**
    * Determine if a source should be processed based on existing data.
+   * Delegates to the pure function in `lib/`.
    */
   static shouldProcess(
     existing: ImportSourceRow | null,
@@ -398,24 +400,6 @@ export class IndexRepository {
     newestAnnotationTs: string | null,
     md5: string | null,
   ): boolean {
-    if (!existing) return true; // Always process if it's a new source
-
-    // If there was a previous error, always re-process
-    if (existing.last_error !== null || existing.last_success_ts === null) return true;
-
-    if (existing.md5 && md5) {
-      if (existing.md5 !== md5) {
-        return true;
-      }
-
-      return !!(newestAnnotationTs && newestAnnotationTs > (existing.newest_annotation_ts ?? ""));
-    }
-
-    if (
-      existing.last_processed_mtime !== stats.mtime ||
-      existing.last_processed_size !== stats.size
-    )
-      return true;
-    return !!(newestAnnotationTs && newestAnnotationTs > (existing.newest_annotation_ts ?? ""));
+    return shouldProcessSource(existing, stats, newestAnnotationTs, md5);
   }
 }

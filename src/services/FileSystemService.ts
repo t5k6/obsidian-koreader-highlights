@@ -8,6 +8,7 @@ import {
   readWithRetry,
   removeWithRetry,
   renameWithRetry,
+  runExclusive,
   writeBinaryWithRetry,
 } from "src/lib/concurrency";
 import { withFsRetry } from "src/lib/concurrency/retry";
@@ -57,12 +58,6 @@ function isNodeErrnoException(e: unknown): e is NodeJS.ErrnoException {
   return e instanceof Error && "code" in e;
 }
 
-// Local cache entry wrapper for typed caches managed via CacheManager
-interface CacheEntry<T> {
-  value: T;
-  timestamp: number;
-}
-
 // Result of folder scans used by walkFolder/getFilesInFolder
 export interface FolderScanResult {
   files: TFile[];
@@ -73,7 +68,7 @@ export class FileSystemService {
   private readonly log;
   private readonly nodeStatsCache!: Cache<
     string,
-    CacheEntry<Result<import("node:fs").Stats, FileSystemFailure>>
+    Result<import("node:fs").Stats, FileSystemFailure>
   >;
   private readonly keyedQueue = new KeyedQueue();
   private renameReplaceSupported: boolean | null = null;
@@ -88,7 +83,7 @@ export class FileSystemService {
     private readonly loggingService: LoggingService,
   ) {
     this.log = this.loggingService.scoped("FileSystemService");
-    this.nodeStatsCache = this.cacheManager.createMap("fs.nodeStats");
+    this.nodeStatsCache = this.cacheManager.createTtlCache("fs.nodeStats", 30_000);
     this.folderScanCache = this.cacheManager.createLru("fs.folderScan", 200);
     this.adapter = this.vault.adapter as ObsidianAdapter;
     this.registerVaultEvents();
@@ -352,7 +347,7 @@ export class FileSystemService {
     const ensured = await this.ensureParentDirectory(dst);
     if (isErr(ensured)) return ensured;
 
-    return this.keyedQueue.run(`atomic:${dst}`, async () => {
+    return runExclusive(`vault:${dst}`, async () => {
       const tmp = Pathing.toVaultPath(
         `${dst}.__tmp__${Date.now()}-${Math.random().toString(36).slice(2)}`,
       );
@@ -409,10 +404,11 @@ export class FileSystemService {
     tmp: VaultPath,
     originalData: ArrayBuffer,
   ): Promise<Result<void, AppFailure>> {
-    const bak = Pathing.toVaultPath(`${dst}.__bak__`);
-    try {
-      await this.vault.adapter.remove(bak);
-    } catch {}
+    // Use a unique backup name with timestamp so concurrent/interleaved writes
+    // do not step on each other's recovery copies.
+    const bak = Pathing.toVaultPath(
+      `${dst}.__bak__${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
 
     if (await this.vault.adapter.exists(dst)) {
       try {
@@ -436,9 +432,12 @@ export class FileSystemService {
           `Atomic write verification failed for ${dst}. Attempting to restore from backup.`,
           verifyResult.error,
         );
-        // Attempt to restore the backup
+        // Attempt to restore the backup.
+        // First remove the potentially corrupt destination so rename succeeds
+        // even on adapters that do not support rename-over-existing.
         if (await this.vault.adapter.exists(bak)) {
           try {
+            await this.vault.adapter.remove(dst).catch(() => {});
             await renameWithRetry(this.vault.adapter, bak, dst);
             this.log.info(`Successfully restored backup for ${dst}.`);
           } catch (restoreErr) {
@@ -456,9 +455,12 @@ export class FileSystemService {
       } catch {}
       return ok(void 0);
     } catch (placeErr: any) {
-      // If the final rename fails, restore the backup
+      // If the final rename fails, restore the backup.
+      // Remove the corrupt destination first so the rename works on adapters
+      // that do not support rename-over-existing.
       if (await this.vault.adapter.exists(bak)) {
         try {
+          await this.vault.adapter.remove(dst).catch(() => {});
           await renameWithRetry(this.vault.adapter, bak, dst);
         } catch {}
       }
@@ -485,7 +487,7 @@ export class FileSystemService {
     const ensured = await this.ensureParentDirectory(p);
     if (isErr(ensured)) return ensured;
 
-    return this.keyedQueue.run(`append:${p}`, async () => {
+    return runExclusive(`vault:${p}`, async () => {
       try {
         if (typeof this.vault.adapter.append === "function") {
           await withFsRetry(
@@ -553,6 +555,10 @@ export class FileSystemService {
   /**
    * Result-based modify (write) of a TFile's text content using Obsidian's Vault API with retry.
    * Centralizes retry policy for higher-level vault writes.
+   *
+   * NOTE: This method does NOT acquire a per-path lock because it is typically called
+   * from higher-level methods that already hold one (e.g. writeVaultFile).
+   * If calling directly, ensure the caller coordinates access to avoid races.
    */
   public async modifyVaultFileWithRetry(
     file: TFile,
@@ -618,35 +624,38 @@ export class FileSystemService {
     content: string,
   ): Promise<Result<TFile, AppFailure>> {
     const p = Pathing.toVaultPath(vaultPath);
-    const ensured = await this.ensureParentDirectory(p);
-    if (isErr(ensured)) return err(ensured.error);
-    const existing = this.getTFileByPath(p);
-    if (existing) {
-      const r = await this.modifyVaultFileWithRetry(existing, content);
-      if (isErr(r)) return err(r.error);
-      return ok(r.value);
-    }
-    // Create new file with retry; on EEXIST race, fallback to modify with retry
-    try {
-      const created = await withFsRetry(() => this.vault.create(p, content), {
-        maxAttempts: 3,
-        baseDelayMs: 30,
-      });
-      return ok(created);
-    } catch (e: unknown) {
-      const code =
-        (e as unknown as { code?: string; Code?: string })?.code ??
-        (e as unknown as { code?: string; Code?: string })?.Code;
-      if (code === "EEXIST") {
-        const now = this.getTFileByPath(p);
-        if (now) {
-          const r = await this.modifyVaultFileWithRetry(now, content);
-          if (isErr(r)) return err(r.error);
-          return ok(r.value);
-        }
+    const key = `vault:${p}`;
+    return runExclusive(key, async () => {
+      const ensured = await this.ensureParentDirectory(p);
+      if (isErr(ensured)) return err(ensured.error);
+      const existing = this.getTFileByPath(p);
+      if (existing) {
+        const r = await this.modifyVaultFileWithRetry(existing, content);
+        if (isErr(r)) return err(r.error);
+        return ok(r.value);
       }
-      return err(toFailure(e, p, "WriteFailed"));
-    }
+      // Create new file with retry; on EEXIST race, fallback to modify with retry
+      try {
+        const created = await withFsRetry(() => this.vault.create(p, content), {
+          maxAttempts: 3,
+          baseDelayMs: 30,
+        });
+        return ok(created);
+      } catch (e: unknown) {
+        const code =
+          (e as unknown as { code?: string; Code?: string })?.code ??
+          (e as unknown as { code?: string; Code?: string })?.Code;
+        if (code === "EEXIST") {
+          const now = this.getTFileByPath(p);
+          if (now) {
+            const r = await this.modifyVaultFileWithRetry(now, content);
+            if (isErr(r)) return err(r.error);
+            return ok(r.value);
+          }
+        }
+        return err(toFailure(e, p, "WriteFailed"));
+      }
+    });
   }
 
   public async ensurePluginDataDir(): Promise<Result<void, AppFailure>> {
@@ -673,17 +682,20 @@ export class FileSystemService {
     opts?: { ignoreNotFound?: boolean },
   ): Promise<Result<void, AppFailure>> {
     const p = Pathing.toVaultPath(vaultPath);
-    try {
-      await removeWithRetry(this.vault.adapter, p, {
-        maxAttempts: 3,
-        baseDelayMs: 25,
-      });
-      return ok(void 0);
-    } catch (e: unknown) {
-      const f = toFailure(e, p, "WriteFailed");
-      if (opts?.ignoreNotFound && f.kind === "NotFound") return ok(void 0);
-      return err(f);
-    }
+    const key = `vault:${p}`;
+    return runExclusive(key, async () => {
+      try {
+        await removeWithRetry(this.vault.adapter, p, {
+          maxAttempts: 3,
+          baseDelayMs: 25,
+        });
+        return ok(void 0);
+      } catch (e: unknown) {
+        const f = toFailure(e, p, "WriteFailed");
+        if (opts?.ignoreNotFound && f.kind === "NotFound") return ok(void 0);
+        return err(f);
+      }
+    });
   }
 
   /** Result-based rename of a vault path with retry. */
@@ -693,17 +705,20 @@ export class FileSystemService {
   ): Promise<Result<void, AppFailure>> {
     const from = Pathing.toVaultPath(fromPath);
     const to = Pathing.toVaultPath(toPath);
-    const ensured = await this.ensureParentDirectory(to);
-    if (isErr(ensured)) return ensured;
-    try {
-      await renameWithRetry(this.vault.adapter, from, to, {
-        maxAttempts: 6,
-        baseDelayMs: 30,
-      });
-      return ok(void 0);
-    } catch (e: unknown) {
-      return err(toFailure(e, from, "WriteFailed"));
-    }
+    const key = `vault:${from}`;
+    return runExclusive(key, async () => {
+      const ensured = await this.ensureParentDirectory(to);
+      if (isErr(ensured)) return ensured;
+      try {
+        await renameWithRetry(this.vault.adapter, from, to, {
+          maxAttempts: 6,
+          baseDelayMs: 30,
+        });
+        return ok(void 0);
+      } catch (e: unknown) {
+        return err(toFailure(e, from, "WriteFailed"));
+      }
+    });
   }
 
   public async vaultExists(vaultPath: string): Promise<Result<boolean, AppFailure>> {
@@ -742,7 +757,13 @@ export class FileSystemService {
     fileName: string,
     obj: unknown,
   ): Promise<Result<void, AppFailure>> {
-    const json = JSON.stringify(obj, null, 2);
+    let json: string;
+    try {
+      json = JSON.stringify(obj, null, 2);
+    } catch (e: unknown) {
+      const p = this.joinPluginDataPath(fileName);
+      return err(toFailure(e, p, "WriteFailed"));
+    }
     return this.writePluginDataTextAtomic(fileName, json);
   }
 
@@ -1056,12 +1077,12 @@ export class FileSystemService {
     filePath: string,
   ): Promise<Result<import("node:fs").Stats, FileSystemFailure>> {
     const cached = this.nodeStatsCache.get(filePath);
-    if (cached) return cached.value;
+    if (cached) return cached;
 
     try {
       const stats = await withFsRetry(() => fsp.stat(filePath));
       const res = ok(stats);
-      this.nodeStatsCache.set(filePath, { value: res, timestamp: Date.now() });
+      this.nodeStatsCache.set(filePath, res);
       return res;
     } catch (error: unknown) {
       const code = isNodeErrnoException(error) ? error.code : undefined;
@@ -1071,10 +1092,7 @@ export class FileSystemService {
             kind: "NotFound",
             path: filePath,
           } as FileSystemFailure);
-          this.nodeStatsCache.set(filePath, {
-            value: res,
-            timestamp: Date.now(),
-          });
+          this.nodeStatsCache.set(filePath, res);
           return res;
         }
         case "EACCES":
@@ -1083,10 +1101,7 @@ export class FileSystemService {
             kind: "PermissionDenied",
             path: filePath,
           } as FileSystemFailure);
-          this.nodeStatsCache.set(filePath, {
-            value: res,
-            timestamp: Date.now(),
-          });
+          this.nodeStatsCache.set(filePath, res);
           return res;
         }
         case "ENOTDIR": {
@@ -1094,10 +1109,7 @@ export class FileSystemService {
             kind: "NotADirectory",
             path: filePath,
           } as FileSystemFailure);
-          this.nodeStatsCache.set(filePath, {
-            value: res,
-            timestamp: Date.now(),
-          });
+          this.nodeStatsCache.set(filePath, res);
           return res;
         }
         default: {
@@ -1106,10 +1118,7 @@ export class FileSystemService {
             path: filePath,
             cause: error,
           } as FileSystemFailure);
-          this.nodeStatsCache.set(filePath, {
-            value: res,
-            timestamp: Date.now(),
-          });
+          this.nodeStatsCache.set(filePath, res);
           return res;
         }
       }
@@ -1207,7 +1216,9 @@ export class FileSystemService {
   }
 
   /**
-   * Attempts an atomic rename only. Returns true on success, false if rename failed.
+   * Attempts an atomic rename only. Returns `ok(true)` on success, `ok(false)` if the
+   * adapter does not support rename-over-existing (capability probe returned false),
+   * or `err(...)` with a structured failure for permission errors, missing sources, etc.
    * Does NOT fall back to copy+delete. Caller controls any fallback behavior.
    */
   public async tryRenameVaultPath(
@@ -1218,14 +1229,23 @@ export class FileSystemService {
     const d = Pathing.toVaultPath(newPath);
     const ensured = await this.ensureParentDirectory(d);
     if (isErr(ensured)) return err(ensured.error);
+
+    // If the capability probe already determined rename-over-existing is not
+    // supported, return ok(false) immediately without attempting the operation.
+    const replaceSupported = await this.probeRenameReplaceSupport();
+    if (!replaceSupported) {
+      return ok(false);
+    }
+
     try {
       await renameWithRetry(this.vault.adapter, s, d, {
         maxAttempts: 6,
         baseDelayMs: 30,
       });
       return ok(true);
-    } catch (_e) {
-      return ok(false);
+    } catch (e) {
+      // Return a structured failure for operational errors (permission, missing source, etc.)
+      return err(toFailure(e, d, "WriteFailed"));
     }
   }
 
@@ -1315,7 +1335,7 @@ export class FileSystemService {
     const ensured = await this.ensureParentDirectory(d);
     if (isErr(ensured)) return ensured;
 
-    return this.keyedQueue.run(`atomic:${d}`, async () => {
+    return runExclusive(`vault:${s}`, async () => {
       try {
         const replaceSupported = await this.probeRenameReplaceSupport();
         if (replaceSupported) {

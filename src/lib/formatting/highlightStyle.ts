@@ -90,12 +90,13 @@ export function styleHighlight(
 ): string {
   if (!text.trim()) return "";
 
+  // Split on paragraph breaks and preserve them as natural markdown paragraphs
   const paragraphs = text
-    .split("\\")
+    .split(/\r?\n\s*\r?\n/)
     .map((p) => escapeMarkdown(escapeHtml(p.trim())))
     .filter(Boolean);
 
-  const processedText = paragraphs.join("<br><br>");
+  const processedText = paragraphs.join("\n\n");
 
   let wrapper: ((content: string) => string) | null = null;
   const key = koColor?.toLowerCase().trim() as ColorName | undefined;
@@ -117,10 +118,8 @@ export function styleHighlight(
     case undefined:
     default: {
       if (drawer === "lighten" && key === "gray") {
-        // This is KOReader's default highlight.
-        wrapper = (content) => content;
+        wrapper = null; // KOReader default: no styling
       } else if (koColor && (isPaletteColor || toRgb(koColor))) {
-        // This handles all other recognized colors for "lighten" and other drawers.
         const bg = isPaletteColor ? KOReaderHighlightColors[key!] : koColor;
         const fg = isPaletteColor ? toFgVar(key!) : bestBW(koColor);
         wrapper = (content) =>

@@ -5,7 +5,7 @@ import { KeyedQueue } from "src/lib/concurrency/concurrency";
 import { isErr } from "src/lib/core/result";
 import { formatAppFailure } from "src/lib/errors/types";
 import { buildBookKey } from "src/lib/metadata/identity";
-import { parse as parseMetadata } from "src/lib/parsing/luaParser";
+import type { Diagnostic } from "src/lib/parsing/luaParser";
 import { Pathing } from "src/lib/pathing";
 import type KoreaderImporterPlugin from "src/main";
 import type { DeviceService } from "src/services/device/DeviceService";
@@ -23,6 +23,8 @@ import type {
   ImportPlan,
   PlannerIO,
 } from "src/services/import/types";
+import type { InteractionService } from "src/services/ui/InteractionService";
+import { withProgress } from "src/services/ui/progress";
 import type { IndexCoordinator } from "src/services/vault/index/IndexCoordinator";
 import {
   type DuplicateHandlingSession,
@@ -30,9 +32,6 @@ import {
   type StaleLocationSession,
   Summary,
 } from "src/types";
-import { InteractionModal } from "src/ui/InteractionModal";
-import { withProgress } from "src/ui/utils/progress";
-import { confirmStaleLocation } from "src/ui/utils/promptUtils";
 import type { FileSystemService } from "../FileSystemService";
 import type { LoggingService } from "../LoggingService";
 import type { NoteEditorService } from "../parsing/NoteEditorService";
@@ -57,6 +56,7 @@ export class ImportService {
     _noteEditorService: NoteEditorService,
     private readonly templateManager: TemplateManager,
     private readonly mergeHandler: MergeHandler,
+    private readonly interactionService: InteractionService,
   ) {
     this.log = this.loggingService.scoped("ImportService");
   }
@@ -94,12 +94,8 @@ export class ImportService {
     return {
       fs: this.fs,
       index: this.localIndexService,
-      parser: (lua: string) => parseMetadata(lua),
-      device: this.device,
       dupFinder: this.dupFinder,
-      log: this.loggingService,
       settings: this.plugin.settings,
-      app: this.app,
     };
   }
 
@@ -124,7 +120,7 @@ export class ImportService {
   ): Promise<{
     plan: ImportPlan;
     ctx: ImportContext;
-    diagnostics: import("../../lib/parsing/luaParser").Diagnostic[];
+    diagnostics: Diagnostic[];
   }> {
     return planImport(initial, this.buildPlannerIO(), degradedScanCache, opts);
   }
@@ -303,7 +299,7 @@ export class ImportService {
           const now = Date.now();
           const data = await this.plugin.pluginDataStore.load();
           const lastRun = data.lastSnapshotGCRunAt ?? 0;
-          const rateLimitMs = 6 * 60 * 60 * 1000; // 6 hours (reduced from 24h)
+          const rateLimitMs = 6 * 60 * 60 * 1000; // 6 hours
           const deletionThreshold = 20; // Bypass rate limit if 20+ deletions
           const deletionsSinceLastGC = this.persistence.getDeletionsSinceLastGC();
 
@@ -326,11 +322,16 @@ export class ImportService {
             // Only update the timestamp if GC ran and did work or failed, to avoid resetting the timer on no-op runs.
             if (gcResult.scanned > 0) {
               const updatedData = { ...data, lastSnapshotGCRunAt: now };
-              await this.plugin.pluginDataStore.save(updatedData);
-
-              this.log.info(
-                `Automatic snapshot GC finished (${reason}). Scanned: ${gcResult.scanned}, Deleted: ${gcResult.deleted}, Failed: ${gcResult.failed}`,
-              );
+              const saveResult = await this.plugin.pluginDataStore.save(updatedData);
+              if (isErr(saveResult)) {
+                this.log.warn(
+                  `Automatic snapshot GC finished (${reason}) but failed to persist GC timestamp: ${saveResult.error}. Scanned: ${gcResult.scanned}, Deleted: ${gcResult.deleted}, Failed: ${gcResult.failed}`,
+                );
+              } else {
+                this.log.info(
+                  `Automatic snapshot GC finished (${reason}). Scanned: ${gcResult.scanned}, Deleted: ${gcResult.deleted}, Failed: ${gcResult.failed}`,
+                );
+              }
             }
           }
         } catch (gcError) {
@@ -417,7 +418,7 @@ export class ImportService {
     const bookKey = buildBookKey(enrichedMeta.docProps);
 
     // Log diagnostics
-    parseDiagnostics.forEach((d: import("src/lib/parsing/luaParser").Diagnostic) => {
+    parseDiagnostics.forEach((d: Diagnostic) => {
       if (d.severity === "error") this.log.error(d.message);
       else if (d.severity === "warn") this.log.warn(d.message);
       else this.log.info(d.message);
@@ -450,8 +451,7 @@ export class ImportService {
         let effectivePlan = plan;
 
         if (effectivePlan.kind === "AWAIT_STALE_LOCATION_CONFIRM") {
-          const choice = await confirmStaleLocation(
-            this.app,
+          const choice = await this.interactionService.confirmStaleLocation(
             {
               title: "Existing Note Found in Different Folder",
               message: `A note for "${effectivePlan.match.luaMetadata.docProps.title}" exists at "${effectivePlan.match.file.path}", outside your current highlights folder. Merge into the existing note?`,
@@ -472,7 +472,7 @@ export class ImportService {
         }
 
         if (effectivePlan.kind === "AWAIT_USER_CHOICE") {
-          const userConfirmed = await InteractionModal.confirm(this.app, {
+          const userConfirmed = await this.interactionService.confirm({
             title: "Duplicate Scan Incomplete",
             message: `The duplicate scan for "${effectivePlan.title}" did not complete. A potential match was found at: ${effectivePlan.existingPath ?? "—"}. Create a new note anyway?`,
             ctaText: "Proceed",

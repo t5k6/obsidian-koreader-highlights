@@ -72,12 +72,12 @@ export class MergeHandler {
 
     switch (strategy) {
       case "auto-merge":
-        return this.executeAutoMerge(analysis, bodyProvider);
+        return this.executeAutoMerge(analysis, bodyProvider, opts);
       case "prompt-user":
-        return this.executeWithUserPrompt(analysis, bodyProvider, session, message);
+        return this.executeWithUserPrompt(analysis, bodyProvider, session, message, opts);
       // ... other cases for future extensibility
       default:
-        return this.executeWithUserPrompt(analysis, bodyProvider, session, message);
+        return this.executeWithUserPrompt(analysis, bodyProvider, session, message, opts);
     }
   }
 
@@ -89,7 +89,13 @@ export class MergeHandler {
     this.log.info(`Auto-merging additions into ${analysis.file.path}`);
     throwIfAborted(opts?.signal);
     const newBody = await bodyProvider();
-    const res = await this._performMerge(analysis.file, newBody, analysis.luaMetadata, "merge");
+    const res = await this._performMerge(
+      analysis.file,
+      newBody,
+      analysis.luaMetadata,
+      "merge",
+      opts,
+    );
     if (isErr(res)) {
       this.log.error(`Auto-merge failed for ${analysis.file.path}`, res.error);
       return err(res.error);
@@ -120,6 +126,7 @@ export class MergeHandler {
           newBody,
           analysis.luaMetadata,
           "replace",
+          opts,
         );
         if (isErr(result)) {
           this.log.error(`Replace failed for ${analysis.file.path}`, result.error);
@@ -130,7 +137,13 @@ export class MergeHandler {
       case "merge": {
         throwIfAborted(opts?.signal);
         const newBody = await bodyProvider();
-        const res = await this._performMerge(analysis.file, newBody, analysis.luaMetadata, "merge");
+        const res = await this._performMerge(
+          analysis.file,
+          newBody,
+          analysis.luaMetadata,
+          "merge",
+          opts,
+        );
         if (isErr(res)) {
           this.log.error(`Merge failed for ${analysis.file.path}`, res.error);
           return err(res.error);
@@ -236,17 +249,32 @@ export class MergeHandler {
         }
       }
 
+      // Wrap the updater to detect whether actual content conflicts were produced.
+      // prepResult.kind === "conflicted" only indicates a missing snapshot, not
+      // real content conflicts. The real hasConflict from mergeNoteBodies is
+      // captured inside the updater closure, so we intercept it here.
+      let detectedContentConflict = false;
+      const wrappedUpdater: import("src/types").NoteUpdater = async (doc) => {
+        const result = await prepResult.updater(doc);
+        if (result && !detectedContentConflict && result.frontmatter?.conflicts === "unresolved") {
+          detectedContentConflict = true;
+        }
+        return result;
+      };
+
       const atomicRes = await this.persistence.updateNoteAtomically({
         file,
-        updater: prepResult.updater,
+        updater: wrappedUpdater,
         uid,
         signal: opts?.signal,
       });
 
       if (isErr(atomicRes)) return atomicRes;
 
-      // Determine if conflicts were present based on the preparation result
-      const conflictsExist = prepResult.kind === "conflicted";
+      // Determine if conflicts were present:
+      // - prepResult.kind === "conflicted" when snapshot was missing (all changes shown as conflicts)
+      // - detectedContentConflict when the annotation merge actually produced conflicts
+      const conflictsExist = prepResult.kind === "conflicted" || detectedContentConflict;
 
       return ok({ file: atomicRes.value.file, hasConflicts: conflictsExist });
     });

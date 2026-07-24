@@ -1,4 +1,4 @@
-import { type App, ButtonComponent, type EventRef, Modal, Scope } from "obsidian";
+import { type App, ButtonComponent, type EventRef, Modal } from "obsidian";
 
 /**
  * Result type for modals. Each modal can define its own result shape.
@@ -35,20 +35,10 @@ export class BaseModal<T = void> extends Modal {
 
   private resolvePromise: ((value: ModalResult<T>) => void) | null = null;
   private hasResolved = false;
-  private shortcuts: Map<string, () => void> = new Map();
   private eventRefs: EventRef[] = [];
-  // Track lifecycle to safely support environments where Modal.open/close
-  // do not invoke onOpen/onClose (e.g., test mocks), while avoiding double calls
-  // in real Obsidian.
-  private _isOpen = false;
-
-  private focusTrapHandler: (event: KeyboardEvent) => void;
 
   constructor(app: App, config: Partial<BaseModalConfig> = {}) {
     super(app);
-
-    // Initialize scope for shortcut registration
-    this.scope = new Scope();
 
     // Merge with defaults, preserving optional render function
     this.config = {
@@ -61,7 +51,6 @@ export class BaseModal<T = void> extends Modal {
       preventMultipleResolve: true,
       ...config,
     } as Required<BaseModalConfig>;
-    this.focusTrapHandler = this.handleFocusTrap.bind(this);
   }
 
   /**
@@ -77,25 +66,8 @@ export class BaseModal<T = void> extends Modal {
   }
 
   /**
-   * Ensure onOpen is executed once per open, even if the underlying Modal implementation
-   * does not call it (as in tests). In real Obsidian, open() already triggers onOpen;
-   * the _isOpen guard prevents double execution.
-   */
-  open(): void {
-    super.open();
-    if (!this._isOpen) {
-      this._isOpen = true;
-      try {
-        this.onOpen();
-      } catch (error) {
-        console.error("Error during modal onOpen:", error);
-      }
-    }
-  }
-
-  /**
-   * Called when the modal opens. Sets up ARIA, shortcuts, and focus.
-   * Subclasses should override renderContent() instead of onOpen().
+   * Called by Modal.open() during the open lifecycle.
+   * Sets up ARIA, renders content, registers shortcuts, and sets initial focus.
    */
   onOpen(): void {
     const { contentEl, titleEl } = this;
@@ -114,8 +86,6 @@ export class BaseModal<T = void> extends Modal {
       titleEl.setText(this.config.title);
     }
 
-    this.containerEl.addEventListener("keydown", this.focusTrapHandler);
-
     // Render the actual content
     if (this.config.render) {
       this.config.render(contentEl);
@@ -133,14 +103,12 @@ export class BaseModal<T = void> extends Modal {
   }
 
   /**
-   * Called when the modal closes. Ensures promise resolution and cleanup.
+   * Called by Modal.close() during the close lifecycle.
+   * Cleans up content, unregisters listeners, resolves the promise.
    */
   onClose(): void {
     // Clear content
     this.contentEl.empty();
-
-    // Unregister shortcuts
-    this.unregisterShortcuts();
 
     // Unregister any workspace/event listeners registered via registerAppEvent
     for (const ref of this.eventRefs) {
@@ -155,25 +123,8 @@ export class BaseModal<T = void> extends Modal {
     // Ensure promise resolves (with current result or null)
     this.resolveIfNeeded(this.result);
 
-    this.containerEl.removeEventListener("keydown", this.focusTrapHandler);
-
     // Allow subclasses to do additional cleanup
     this.onCleanup();
-  }
-
-  /**
-   * Mirror the open() logic to guarantee onClose runs once per close.
-   */
-  close(): void {
-    if (this._isOpen) {
-      this._isOpen = false;
-      try {
-        this.onClose();
-      } catch (error) {
-        console.error("Error during modal onClose:", error);
-      }
-    }
-    super.close();
   }
 
   /**
@@ -211,23 +162,9 @@ export class BaseModal<T = void> extends Modal {
 
   /**
    * Register a keyboard shortcut for this modal.
-   * Shortcuts are automatically cleaned up on close.
    */
   protected registerShortcut(modifiers: string[], key: string, handler: () => void): void {
-    const id = `${modifiers.join("+")}+${key}`;
-
-    // Prevent duplicate registration
-    if (this.shortcuts.has(id)) return;
-
-    const wrappedHandler = () => {
-      // Obsidian's Scope.register typing is () => void in some versions.
-      // Avoid relying on event object here for compatibility.
-      // Consumers can manage preventDefault via their own DOM listeners if needed.
-      handler();
-    };
-
-    this.scope.register(modifiers as Parameters<Scope["register"]>[0], key, wrappedHandler);
-    this.shortcuts.set(id, wrappedHandler);
+    this.scope.register(modifiers as Parameters<typeof this.scope.register>[0], key, handler);
   }
 
   /**
@@ -257,14 +194,6 @@ export class BaseModal<T = void> extends Modal {
     // Fallback to cancel if no CTA is found, maintaining safe default behavior.
     this.cancel();
   }
-  /**
-   * Unregister all shortcuts (called automatically on close).
-   */
-  private unregisterShortcuts(): void {
-    // The scope is automatically cleaned up by Obsidian,
-    // but we clear our tracking map
-    this.shortcuts.clear();
-  }
 
   /**
    * Setup ARIA attributes for accessibility.
@@ -287,8 +216,7 @@ export class BaseModal<T = void> extends Modal {
    * Subclasses can override getFocusElement() to customize.
    */
   private setInitialFocus(): void {
-    // Allow a small delay for DOM to settle
-    setTimeout(() => {
+    requestAnimationFrame(() => {
       const elementToFocus = this.getFocusElement();
       if (elementToFocus) {
         elementToFocus.focus();
@@ -296,7 +224,7 @@ export class BaseModal<T = void> extends Modal {
         // Fallback to the container itself
         this.contentEl.focus();
       }
-    }, 50);
+    });
   }
 
   /**
@@ -362,48 +290,5 @@ export class BaseModal<T = void> extends Modal {
       if (spec.disabled) btn.setDisabled(true);
       if (spec.tooltip) btn.setTooltip(spec.tooltip);
     });
-  }
-
-  /**
-   * Finds all focusable elements within the modal's content.
-   */
-  private getFocusableElements(): HTMLElement[] {
-    return Array.from(
-      this.contentEl.querySelectorAll<HTMLElement>(
-        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="0"])',
-      ),
-    );
-  }
-
-  /**
-   * Handles keyboard events to trap focus within the modal.
-   */
-  private handleFocusTrap(event: KeyboardEvent): void {
-    if (event.key !== "Tab") return;
-
-    const focusableElements = this.getFocusableElements();
-    if (focusableElements.length === 0) {
-      event.preventDefault();
-      return;
-    }
-
-    const firstElement = focusableElements[0];
-    const lastElement = focusableElements[focusableElements.length - 1];
-    const activeElement =
-      this.app.workspace.activeLeaf?.view.containerEl.doc.activeElement ?? document.activeElement;
-
-    if (event.shiftKey) {
-      // Tabbing backwards
-      if (activeElement === firstElement) {
-        lastElement.focus();
-        event.preventDefault();
-      }
-    } else {
-      // Tabbing forwards
-      if (activeElement === lastElement) {
-        firstElement.focus();
-        event.preventDefault();
-      }
-    }
   }
 }

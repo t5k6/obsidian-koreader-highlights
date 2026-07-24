@@ -11,19 +11,19 @@ import { InteractionModal } from "src/ui/InteractionModal";
 import { SettingsTab } from "src/ui/SettingsTab";
 import { StatusBarManager } from "src/ui/StatusBarManager";
 import { DIContainer } from "./core/DIContainer";
-import { MigrationManager } from "./core/MigrationManager";
-import { PluginDataStore } from "./core/PluginDataStore";
 import { registerServices } from "./core/registerServices";
-import { DEFAULT_SETTINGS } from "./core/settingsSchema";
 import { SETTINGS_TOKEN } from "./core/tokens";
+import { DEFAULT_SETTINGS } from "./lib/core/settingsSchema";
 import { type AppResult, formatError } from "./lib/errors/types";
 import { isTFile, isTFolder } from "./lib/obsidian/typeguards";
 import { Pathing } from "./lib/pathing";
+import { MigrationManager } from "./services/MigrationManager";
+import { PluginDataStore } from "./services/PluginDataStore";
 import { NotePersistenceService } from "./services/vault/NotePersistenceService";
 import type { KoreaderHighlightImporterSettings } from "./types";
 
 export default class KoreaderImporterPlugin extends Plugin {
-  public settings!: KoreaderHighlightImporterSettings;
+  public declare settings: KoreaderHighlightImporterSettings;
   public settingTab!: SettingsTab;
   public loggingService!: LoggingService;
   private diContainer!: DIContainer;
@@ -115,7 +115,7 @@ export default class KoreaderImporterPlugin extends Plugin {
   }
 
   private initDI(): void {
-    this.diContainer = new DIContainer(this.loggingService);
+    this.diContainer = new DIContainer(this.loggingService.scoped("DIContainer"));
     this.diContainer.registerValue(LoggingService, this.loggingService);
     // Register default settings early so service dependencies can resolve
     this.diContainer.registerValue(SETTINGS_TOKEN, { ...DEFAULT_SETTINGS });
@@ -149,7 +149,14 @@ export default class KoreaderImporterPlugin extends Plugin {
       settings: loadedData.settings,
     });
     if (migratedData !== loadedData) {
-      await this.dataStore.save(migratedData);
+      const saveRes = await this.dataStore.save(migratedData);
+      if (isErr(saveRes)) {
+        this.loggingService?.error(
+          "KoreaderImporterPlugin",
+          "Failed to save migrated data",
+          saveRes.error,
+        );
+      }
     }
 
     this.settings = migratedData.settings;
@@ -352,9 +359,13 @@ export default class KoreaderImporterPlugin extends Plugin {
     const oldSettings = { ...this.settings };
     // The `this.settings` object has already been mutated by the UI.
     // We are now explicitly saving that state.
-    const updatedData = await this.dataStore.saveSettings(this.settings);
+    const result = await this.dataStore.saveSettings(this.settings);
+    if (isErr(result)) {
+      new Notice(`Failed to save settings: ${result.error.kind}`);
+      return;
+    }
 
-    this.settings = updatedData.settings; // Re-assign the normalized settings
+    this.settings = result.value.settings; // Re-assign the normalized settings
     this.diContainer.notifySettingsChanged(this.settings, oldSettings);
 
     if (forceUpdate && this.settingTab) {

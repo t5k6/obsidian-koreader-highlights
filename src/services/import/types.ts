@@ -85,10 +85,7 @@ export interface ImportIO {
   log: LoggingService;
 }
 
-export type PlannerIO = Pick<
-  ImportIO,
-  "fs" | "index" | "parser" | "device" | "dupFinder" | "log" | "settings" | "app"
->;
+export type PlannerIO = Pick<ImportIO, "fs" | "index" | "dupFinder" | "settings">;
 
 export type ExecutorIO = Pick<
   ImportIO,

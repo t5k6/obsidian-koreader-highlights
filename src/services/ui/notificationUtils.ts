@@ -26,7 +26,7 @@ export async function notifyOnError<T, E = AppFailure>(
     let msg: string;
     if (ops?.message) {
       msg = typeof ops.message === "function" ? ops.message(res.error as any) : ops.message;
-    } else if (!!res.error && typeof res.error === "object" && "kind" in (res.error as any)) {
+    } else if (res.error && typeof res.error === "object" && "kind" in (res.error as any)) {
       msg = formatAppFailure(res.error as unknown as AppFailure);
     } else {
       const err = res.error;

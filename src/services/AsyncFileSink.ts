@@ -10,7 +10,7 @@ async function ensureDir(fs: FileSystemService, dir: string) {
   // Best-effort ensure via FileSystemService
   const res = await fs.ensureVaultFolder(dir);
   if (isErr(res)) {
-    // Swallow: logging is best-effort and should not throw
+    console.warn("AsyncFileSink: Failed to ensure log directory", res.error);
     return;
   }
 }
@@ -127,8 +127,8 @@ export class AsyncFileSink {
         await this.ensureFileForToday();
         if (!this.curFilePath) return;
         await this.fs.appendVaultText(this.curFilePath, toWrite);
-      } catch {
-        // swallow; file logging is best-effort
+      } catch (e) {
+        console.warn("AsyncFileSink: Failed to flush log", e);
       } finally {
         this.flushInFlight = null;
       }

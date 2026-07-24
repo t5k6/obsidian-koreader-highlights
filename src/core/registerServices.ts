@@ -1,6 +1,5 @@
 import type { App } from "obsidian";
 import { CacheManager } from "src/lib/cache/CacheManager";
-import { IndexRepository } from "src/lib/database/indexRepository";
 import type KoreaderImporterPlugin from "src/main";
 import { CommandManager } from "src/services/command/CommandManager";
 import { DeviceService } from "src/services/device/DeviceService";
@@ -11,9 +10,11 @@ import { NoteEditorService } from "src/services/parsing/NoteEditorService";
 import { TemplateManager } from "src/services/parsing/TemplateManager";
 import { SqlJsManager } from "src/services/SqlJsManager";
 import { IndexRebuildStatusService } from "src/services/ui/IndexRebuildStatusService";
+import { ObsidianInteractionService } from "src/services/ui/ObsidianInteractionService";
 import { DuplicateFinder } from "src/services/vault/DuplicateFinder";
 import { IndexCoordinator } from "src/services/vault/index/IndexCoordinator";
 import { IndexDatabase } from "src/services/vault/index/IndexDatabase";
+import { IndexRepository } from "src/services/vault/index/IndexRepository";
 import { MergeHandler } from "src/services/vault/MergeHandler";
 import { NotePersistenceService } from "src/services/vault/NotePersistenceService";
 import { VaultBookScanner } from "src/services/vault/VaultBookScanner";
@@ -24,6 +25,7 @@ import type { DIContainer } from "./DIContainer";
 import {
   APP_TOKEN,
   DUPLICATE_MODAL_FACTORY_TOKEN,
+  INTERACTION_SERVICE_TOKEN,
   PLUGIN_TOKEN,
   SETTINGS_TOKEN,
   VAULT_TOKEN,
@@ -50,7 +52,11 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
   // --- Level 0: Foundational (No internal dependencies) ---
 
   // --- Level 0.5: Depends on LoggingService ---
-  container.register(CacheManager, [LoggingService]);
+  container.registerFactory(
+    CacheManager,
+    (_container, loggingService) => new CacheManager(loggingService.scoped("CacheManager")),
+    [LoggingService],
+  );
   container.register(NoteEditorService, [APP_TOKEN, LoggingService, FileSystemService]);
 
   // --- Level 1: Depends on Level 0 or Tokens ---
@@ -83,6 +89,11 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
   ]);
 
   // --- UI-specific Services ---
+  container.registerFactory(
+    INTERACTION_SERVICE_TOKEN,
+    (_container: DIContainer, app: App) => new ObsidianInteractionService(app),
+    [APP_TOKEN],
+  );
   container.register(StatusBarManager, [APP_TOKEN, PLUGIN_TOKEN, IndexCoordinator, CommandManager]);
   container.register(IndexRebuildStatusService, [IndexDatabase, LoggingService]);
 
@@ -151,6 +162,7 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
     NoteEditorService,
     TemplateManager,
     MergeHandler,
+    INTERACTION_SERVICE_TOKEN,
   ]);
 
   // --- Level 3: Depends on Level 2 ---
@@ -165,5 +177,6 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
     FileSystemService,
     NoteEditorService,
     NotePersistenceService,
+    INTERACTION_SERVICE_TOKEN,
   ]);
 }

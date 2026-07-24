@@ -1,139 +1,97 @@
 import { Notice, type Setting } from "obsidian";
 import { Pathing } from "src/lib/pathing";
 
-export async function pickDirectory(title: string): Promise<string | undefined> {
-  // Normalize picked system path using shared utility, then ensure trailing slash
-  const normalizePickedDir = (p: string): string => {
-    const sys = Pathing.normalizeSystemPath(p ?? "");
-    return sys ? `${sys}/` : "";
+type PickPathOptions = {
+  kind?: "directory" | "file";
+  filters?: { name: string; extensions: string[] }[];
+};
+
+// Sentinel value: a provider returns this when the API is unavailable
+// (as opposed to the dialog being shown but cancelled/failed).
+const UNAVAILABLE = Symbol("picker-unavailable");
+
+/**
+ * Opens a native OS dialog to pick a directory or file path.
+ * Returns the normalized path, or undefined if the user cancelled.
+ */
+export async function pickPath(
+  title: string,
+  options?: PickPathOptions,
+): Promise<string | undefined> {
+  const properties =
+    options?.kind === "file"
+      ? ["openFile", "dontAddToRecent"]
+      : ["openDirectory", "dontAddToRecent"];
+
+  const normalizePicked = (p: string): string => {
+    const normalized = Pathing.normalizeSystemPath(p ?? "");
+    if (!normalized) return "";
+    // For directories, ensure trailing slash
+    return options?.kind === "file" ? normalized : `${normalized}/`;
   };
 
-  // Common handler for Electron dialog results
   const handleResult = (
     res: { canceled?: boolean; filePaths?: string[] } | undefined,
   ): string | undefined => {
-    if (!res || res.canceled || !res.filePaths || res.filePaths.length === 0) return undefined;
-    return normalizePickedDir(res.filePaths[0]);
+    if (!res || res.canceled || !res.filePaths || res.filePaths.length === 0) return;
+    const picked = normalizePicked(res.filePaths[0]);
+    return picked || undefined;
   };
 
-  // Provider pattern: try multiple dialog providers in order
-  const providers: Array<() => Promise<{ canceled?: boolean; filePaths?: string[] } | undefined>> =
-    [
-      // Provider 1: modern window.electron
-      async () => {
-        const anyWindow = window as unknown as { electron?: any };
-        const wElectron = anyWindow?.electron;
-        if (wElectron?.showOpenDialog) {
-          return await wElectron.showOpenDialog({
-            properties: ["openDirectory", "dontAddToRecent"],
-            title,
-          });
+  type ProviderResult = typeof UNAVAILABLE | { canceled?: boolean; filePaths?: string[] } | undefined;
+
+  const dialogOptions = {
+    properties: properties as Array<string>,
+    title,
+    filters: options?.kind === "file" ? options?.filters : undefined,
+  };
+
+  // Provider pattern: try multiple Electron APIs in order.
+  // Each provider returns UNAVAILABLE if the API doesn't exist,
+  // so we can distinguish "provider didn't run" from "dialog was cancelled."
+  const providers: Array<() => Promise<ProviderResult>> = [
+    // Provider 1: window.electron (modern Electron API)
+    async () => {
+      const anyWindow = window as unknown as { electron?: { showOpenDialog: Function } };
+      if (anyWindow?.electron?.showOpenDialog) {
+        return await anyWindow.electron.showOpenDialog(dialogOptions);
+      }
+      return UNAVAILABLE;
+    },
+    // Provider 2: electron.remote.dialog (fallback for some Obsidian configurations)
+    async () => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const electron = require("electron");
+        const dlg = electron?.remote?.dialog;
+        if (dlg?.showOpenDialog) {
+          return await dlg.showOpenDialog(dialogOptions);
         }
-        return undefined;
-      },
-      // Provider 2: legacy electron.remote.dialog (sandbox fallback)
-      async () => {
-        try {
-          // eslint-disable-next-line @typescript-eslint/no-var-requires
-          const electron = require("electron");
-          const dlg = electron?.remote?.dialog;
-          if (dlg?.showOpenDialog) {
-            return await dlg.showOpenDialog({
-              properties: ["openDirectory", "dontAddToRecent"],
-              title,
-            });
-          }
-        } catch {
-          // require can be unavailable in sandbox – ignore
-        }
-        return undefined;
-      },
-    ];
+      } catch {
+        // require unavailable in sandbox — ignore
+      }
+      return UNAVAILABLE;
+    },
+  ];
 
   for (const provider of providers) {
     try {
       const res = await provider();
-      const dir = handleResult(res);
-      if (dir) return dir;
+      if (res === UNAVAILABLE) continue; // API not available, try next
+      const picked = handleResult(res);
+      if (picked) return picked;
+      // Dialog was shown but user cancelled — stop here, don't fall through
+      return;
     } catch {
-      // ignore provider failure and try next
+      // provider threw unexpectedly — try next
     }
   }
 
-  // No available dialog API succeeded
-  console.warn(
+  console.debug(
     "KOReader Importer: No folder picker API available (window.electron/showOpenDialog or electron.remote.dialog)",
   );
-  new Notice("Folder picker is unavailable. Enter the path manually.");
-  return undefined;
-}
-
-export async function pickFile(
-  title: string,
-  options?: {
-    filters?: { name: string; extensions: string[] }[];
-  },
-): Promise<string | undefined> {
-  const normalizePickedFile = (p: string): string => {
-    return Pathing.normalizeSystemPath(p ?? "");
-  };
-
-  const handleResult = (
-    res: { canceled?: boolean; filePaths?: string[] } | undefined,
-  ): string | undefined => {
-    if (!res || res.canceled || !res.filePaths || res.filePaths.length === 0) return undefined;
-    const normalized = normalizePickedFile(res.filePaths[0]);
-    return normalized || undefined;
-  };
-
-  const providers: Array<() => Promise<{ canceled?: boolean; filePaths?: string[] } | undefined>> =
-    [
-      async () => {
-        const anyWindow = window as unknown as { electron?: any };
-        const wElectron = anyWindow?.electron;
-        if (wElectron?.showOpenDialog) {
-          return await wElectron.showOpenDialog({
-            properties: ["openFile", "dontAddToRecent"],
-            title,
-            filters: options?.filters,
-          });
-        }
-        return undefined;
-      },
-      async () => {
-        try {
-          // eslint-disable-next-line @typescript-eslint/no-var-requires
-          const electron = require("electron");
-          const dlg = electron?.remote?.dialog;
-          if (dlg?.showOpenDialog) {
-            return await dlg.showOpenDialog({
-              properties: ["openFile", "dontAddToRecent"],
-              title,
-              filters: options?.filters,
-            });
-          }
-        } catch {
-          // sandbox / require unavailable
-        }
-        return undefined;
-      },
-    ];
-
-  for (const provider of providers) {
-    try {
-      const res = await provider();
-      const file = handleResult(res);
-      if (file) return file;
-    } catch {
-      // ignore provider failure and try next
-    }
-  }
-
-  console.warn(
-    "KOReader Importer: No file picker API available (window.electron/showOpenDialog or electron.remote.dialog)",
-  );
   new Notice("File picker is unavailable. Enter the path manually.");
-  return undefined;
+  return;
 }
 
 /**

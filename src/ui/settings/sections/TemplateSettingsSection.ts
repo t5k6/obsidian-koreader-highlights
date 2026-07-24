@@ -9,6 +9,7 @@ import { InteractionModal } from "src/ui/InteractionModal";
 import { TemplatePreviewModal } from "src/ui/TemplatePreviewModal";
 import { runAsyncAction } from "src/ui/utils/actionUtils";
 import { SettingsSection } from "../SettingsSection";
+import { FolderSuggest } from "../suggesters/FolderSuggester";
 
 export class TemplateSettingsSection extends SettingsSection {
   constructor(
@@ -70,10 +71,7 @@ export class TemplateSettingsSection extends SettingsSection {
             .setPlaceholder(`Default: ${DEFAULT_TEMPLATES_FOLDER}`)
             .setValue(template.templateDir);
 
-          // Dynamic import to avoid circular dependencies
-          import("../suggesters/FolderSuggester").then(({ FolderSuggest }) => {
-            new FolderSuggest(this.app, search.inputEl);
-          });
+          new FolderSuggest(this.app, search.inputEl);
 
           search.inputEl.addEventListener("blur", async () => {
             const normalized = Pathing.toVaultPath(search.getValue());

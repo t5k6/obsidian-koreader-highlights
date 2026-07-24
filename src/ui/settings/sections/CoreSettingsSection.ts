@@ -1,9 +1,11 @@
 import { Setting } from "obsidian";
 import { DEFAULT_HIGHLIGHTS_FOLDER } from "src/constants";
 import { DeviceService } from "src/services/device/DeviceService";
+import { Pathing } from "src/lib/pathing";
 import { renderValidationError } from "src/ui/utils/modalComponents";
 import { SettingsSection } from "../SettingsSection";
-import { attachBrowseIconButton, pickDirectory, pickFile } from "../utils";
+import { attachBrowseIconButton, pickPath } from "../utils";
+import { FolderSuggest } from "../suggesters/FolderSuggester";
 
 export class CoreSettingsSection extends SettingsSection {
   protected renderContent(container: HTMLElement): void {
@@ -20,6 +22,8 @@ export class CoreSettingsSection extends SettingsSection {
           .setValue(this.plugin.settings.koreaderScanPath)
           .onChange(async (v) => {
             this.plugin.settings.koreaderScanPath = v;
+            // Reset the stats DB override so it auto-detects from the new scan path
+            this.plugin.settings.statsDbPathOverride = "";
             this.debouncedSave();
             // Debounced validation to avoid excessive async calls during typing
             debouncedValidatePath(v);
@@ -88,9 +92,11 @@ export class CoreSettingsSection extends SettingsSection {
       inputEl: scanPathSetting.controlEl.querySelector("input") as HTMLInputElement,
       icon: "folder-open",
       tooltip: "Browse…",
-      onPick: async () => pickDirectory("Select KOReader root folder"),
+      onPick: async () => pickPath("Select KOReader root folder", { kind: "directory" }),
       onSave: async (v) => {
         this.plugin.settings.koreaderScanPath = v;
+        // Reset the stats DB override so it auto-detects from the new scan path
+        this.plugin.settings.statsDbPathOverride = "";
         this.debouncedSave();
         // Immediate validation for browse actions
         validatePath(v);
@@ -122,7 +128,8 @@ export class CoreSettingsSection extends SettingsSection {
       icon: "folder-open",
       tooltip: "Browse…",
       onPick: () =>
-        pickFile("Select KOReader statistics database", {
+        pickPath("Select KOReader statistics database", {
+          kind: "file",
           filters: [{ name: "SQLite DB", extensions: ["sqlite3", "sqlite", "db"] }],
         }),
       onSave: async (v) => {
@@ -141,14 +148,10 @@ export class CoreSettingsSection extends SettingsSection {
           .setPlaceholder(`Default: ${DEFAULT_HIGHLIGHTS_FOLDER}`)
           .setValue(this.plugin.settings.highlightsFolder);
 
-        // Dynamic import to avoid circular dependencies if any
-        import("../suggesters/FolderSuggester").then(({ FolderSuggest }) => {
-          new FolderSuggest(this.app, search.inputEl, { maxVisibleItems: 20 });
-        });
+        new FolderSuggest(this.app, search.inputEl, { maxVisibleItems: 20 });
 
         search.inputEl.addEventListener("blur", async () => {
           // Normalize on blur
-          const { Pathing } = await import("src/lib/pathing");
           // Get value directly from the input element to ensure we have the latest
           const rawValue = search.inputEl.value || search.getValue();
           const normalized = Pathing.toVaultPath(rawValue);

@@ -77,14 +77,13 @@ export function mergeNoteBodies(
   const regions = performDiff3(currentBody, baseBody, incomingBody);
   const result = formatConflictRegions(regions);
 
-  // Safety Heuristic: Force conflict if incoming is empty but local has grown,
-  // preventing accidental deletion of user content if parsing failed silently upstream.
-  if (
-    !result.hasConflict &&
-    incomingBody.trim() === "" &&
-    currentBody.trim() !== "" &&
-    currentBody.length > baseBody.length
-  ) {
+  // Safety Heuristic: Force conflict if incoming is empty but local is not,
+  // preventing silent data loss if parsing failed silently upstream.
+  // The old guard also required `currentBody.length > baseBody.length`, but
+  // that only caught edits; unedited notes with a failed import would still
+  // collapse silently. This broader check always forces review when incoming
+  // is empty and the current note has content.
+  if (!result.hasConflict && incomingBody.trim() === "" && currentBody.trim() !== "") {
     // Synthesize a full-file conflict to force user review
     const globalConflict = [
       {

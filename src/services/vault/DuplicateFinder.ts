@@ -71,8 +71,18 @@ export class DuplicateFinder implements SettingsObserver {
     }
 
     // Priority 2: Strong identifiers from KOReader metadata
+    //
+    // NOTE: This strategy currently cannot produce candidates because the
+    // KOReader stats DB does not store external identifiers (ISBN, UUID, etc.).
+    // Identifiers live in the per-book Lua metadata files, not in SQLite.
+    // See statisticsCore.queryBooksByIdentifiers for the full explanation.
+    // This strategy will gracefully fall through to MD5 / index / scan.
     const strongIds = getStrongIdentifiers(luaMetadata.docProps);
     if (strongIds.length > 0) {
+      this.log.debug(
+        `Strong identifiers present (${strongIds.map((id) => id.scheme).join(", ")}) ` +
+          `but stats DB identifier lookup is unavailable. Falling through.`,
+      );
       const candidates = await this._findViaStrongIdentifiers(strongIds);
       if (candidates.length > 0) {
         const match = await this._findAndAnalyzeBest(candidates, luaMetadata);
@@ -346,6 +356,9 @@ export class DuplicateFinder implements SettingsObserver {
       if (validIds.length === 0) return [];
 
       // Query KOReader stats DB for books with matching identifiers
+      // Always returns empty — see statisticsCore.queryBooksByIdentifiers doc.
+      // This is a known limitation: KOReader stores identifiers in Lua metadata
+      // files, not in the statistics SQLite database.
       const statsBooks = await this.deviceService.queryBooksByIdentifiers(
         validIds as { scheme: string; value: string }[],
       );

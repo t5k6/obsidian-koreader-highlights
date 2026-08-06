@@ -170,7 +170,7 @@ function determineImportAction(
 async function collectMissingTargets(
   targetPaths: string[],
   fs: PlannerIO["fs"],
-  signal?: AbortSignal,
+  _signal?: AbortSignal,
 ): Promise<{ missingPaths: string[]; diagnostics: Diagnostic[] }> {
   if (targetPaths.length === 0) return { missingPaths: [], diagnostics: [] };
   let missingPaths: string[] = [];

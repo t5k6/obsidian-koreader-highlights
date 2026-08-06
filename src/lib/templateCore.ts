@@ -233,7 +233,7 @@ export function renderGroup(
         globalThis.crypto.getRandomValues(arr);
       } else {
         // Fallback for older Node.js without globalThis.crypto
-        const crypto = require("crypto");
+        const crypto = require("node:crypto");
         const bytes = crypto.randomBytes(2);
         arr.set(bytes);
       }

@@ -22,14 +22,7 @@ export class IndexRebuildStatusService {
   private handleRebuildStatus(status: RebuildStatus): void {
     switch (status.phase) {
       case "rebuilding":
-        // Could update status bar or show progress notice
-        if (status.progress) {
-          this.log.info(
-            `Index rebuild progress: ${status.progress.current}/${status.progress.total}`,
-          );
-        } else {
-          this.log.info("Index rebuild started");
-        }
+        // No user-visible action needed during rebuild — only surface completion/failure
         break;
       case "complete":
         new Notice("Index rebuild completed successfully", 3000);

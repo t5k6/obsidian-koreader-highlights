@@ -5,7 +5,6 @@ import type { AppFailure } from "src/lib/errors/types";
 import { formatAppFailure } from "src/lib/errors/types";
 import { prepareNoteCreation } from "src/lib/noteCore";
 import { renderAnnotations } from "src/lib/templateCore";
-import type { DuplicateHandlingSession } from "src/types";
 import type { ExecResult, ExecutorIO, ImportContext, ImportPlan } from "./types";
 
 /**
@@ -14,7 +13,6 @@ import type { ExecResult, ExecutorIO, ImportContext, ImportPlan } from "./types"
 export async function executeImportPlan(
   plan: ImportPlan,
   ctx: ImportContext,
-  session: DuplicateHandlingSession,
   io: ExecutorIO,
   opts?: { signal?: AbortSignal },
 ): Promise<ExecResult> {
@@ -76,7 +74,6 @@ export async function executeImportPlan(
           }
           return bodyResult.value;
         },
-        session,
         undefined,
         opts,
       );

@@ -1,6 +1,6 @@
 import { type App, Setting, type TextComponent } from "obsidian";
-import { BaseModal } from "./BaseModal";
-import { createApplyToAllToggle } from "./utils/modalComponents";
+import { PromiseModal } from "./PromiseModal";
+import { createApplyToAllToggle, createButtonRow } from "./utils/modalComponents";
 
 // --- Type-Safe Configuration (Discriminated Union) ---
 
@@ -33,7 +33,13 @@ type InteractionModalConfig =
         cta?: boolean;
         warning?: boolean;
       }>;
-      session?: { applyToAll: boolean }; // Optional support for "Apply to all"
+      /**
+       * Show an "Apply to all" toggle. The `initial` value seeds the toggle state.
+       * Presence of this field renders the toggle; absence hides it.
+       */
+      applyToAll?: { initial: boolean };
+      /** @deprecated Use `applyToAll` instead */
+      session?: { applyToAll: boolean };
     };
 
 // --- Type-Safe Result ---
@@ -48,24 +54,22 @@ type InteractionModalResult<C extends InteractionModalConfig> = C["mode"] extend
 
 /**
  * A consolidated, type-safe modal for common user interactions like prompts and confirmations.
- * Replaces multiple single-purpose modal classes.
  */
-export class InteractionModal<C extends InteractionModalConfig> extends BaseModal<
+export class InteractionModal<C extends InteractionModalConfig> extends PromiseModal<
   InteractionModalResult<C>
 > {
   private value: string;
   private inputComponent?: TextComponent;
 
-  // Renamed constructor property from 'config' to 'options' to avoid conflict with BaseModal.
   private constructor(
     app: App,
     private options: C,
   ) {
-    super(app, { title: options.title, enableEnter: true, focusOnOpen: true });
+    super(app);
     this.value = this.options.mode === "prompt" ? (this.options.defaultValue ?? "") : "";
   }
 
-  // --- Static Factory Methods for Clean Usage ---
+  // --- Static Factory Methods ---
 
   public static async prompt(
     app: App,
@@ -105,20 +109,26 @@ export class InteractionModal<C extends InteractionModalConfig> extends BaseModa
     } | null;
     return {
       choice: (res?.choice as T | null) ?? null,
-      applyToAll: res?.applyToAll ?? options.session?.applyToAll ?? false,
+      applyToAll:
+        res?.applyToAll ?? options.applyToAll?.initial ?? options.session?.applyToAll ?? false,
     };
   }
 
   // --- Internal Rendering and Logic ---
 
-  protected renderContent(contentEl: HTMLElement): void {
+  onOpen(): void {
+    const { contentEl, titleEl } = this;
+
+    contentEl.empty();
+    titleEl.setText(this.options.title);
+
     if (this.options.message) {
       contentEl.createEl("p", { text: this.options.message });
     }
 
     switch (this.options.mode) {
       case "confirm":
-        this.createButtonRow(contentEl, [
+        createButtonRow(contentEl, [
           {
             text: this.options.cancelText ?? "Cancel",
             onClick: () => this.resolveAndClose(false as any),
@@ -132,12 +142,10 @@ export class InteractionModal<C extends InteractionModalConfig> extends BaseModa
         break;
 
       case "prompt": {
-        // Capture the narrowed type in a constant before the callback.
         const options = this.options;
         new Setting(contentEl).addText((text: TextComponent) => {
           this.inputComponent = text;
           text
-            // Now we use the constant `options`, whose type is correctly narrowed to the 'prompt' config.
             .setPlaceholder(options.placeholder ?? "")
             .setValue(this.value)
             .onChange((v) => {
@@ -145,7 +153,7 @@ export class InteractionModal<C extends InteractionModalConfig> extends BaseModa
             });
           text.inputEl.addEventListener("focus", () => text.inputEl.select());
         });
-        this.createButtonRow(contentEl, [
+        createButtonRow(contentEl, [
           { text: "Cancel", onClick: () => this.resolveAndClose(null as any) },
           { text: "Submit", cta: true, onClick: () => this.submitPrompt() },
         ]);
@@ -153,6 +161,8 @@ export class InteractionModal<C extends InteractionModalConfig> extends BaseModa
       }
 
       case "choice": {
+        let applyToAll =
+          this.options.applyToAll?.initial ?? this.options.session?.applyToAll ?? false;
         const buttons = this.options.choices.map((c) => ({
           text: c.label,
           cta: c.cta,
@@ -160,30 +170,48 @@ export class InteractionModal<C extends InteractionModalConfig> extends BaseModa
           onClick: () =>
             this.resolveAndClose({
               choice: c.value,
-              applyToAll: this.options.session?.applyToAll ?? false,
+              applyToAll,
             } as any),
         }));
-        this.createButtonRow(contentEl, buttons);
+        createButtonRow(contentEl, buttons);
 
-        // Conditionally render the "Apply to all" toggle if a session is provided.
-        if (this.options.session) {
-          createApplyToAllToggle(contentEl, this.options.session);
+        if (this.options.applyToAll || this.options.session) {
+          createApplyToAllToggle(contentEl, applyToAll, (value) => {
+            applyToAll = value;
+          });
         }
         break;
       }
     }
-  }
 
-  protected getFocusElement(): HTMLElement | null {
-    return this.inputComponent?.inputEl ?? super.getFocusElement();
-  }
+    // Setup Enter key
+    this.scope.register([], "Enter", () => {
+      if (this.options.mode === "prompt") {
+        this.submitPrompt();
+      } else {
+        const primaryButton =
+          this.contentEl.querySelector<HTMLButtonElement>(".cta:not([disabled])");
+        if (primaryButton) {
+          primaryButton.click();
+        } else {
+          this.cancel();
+        }
+      }
+    });
 
-  protected handleEnter(): void {
-    if (this.options.mode === "prompt") {
-      this.submitPrompt();
-    } else {
-      super.handleEnter();
-    }
+    // Set initial focus
+    requestAnimationFrame(() => {
+      const focusable =
+        this.inputComponent?.inputEl ??
+        this.contentEl.querySelector<HTMLElement>(
+          'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex="0"]',
+        );
+      if (focusable) {
+        focusable.focus();
+      } else {
+        this.contentEl.focus();
+      }
+    });
   }
 
   private submitPrompt(): void {

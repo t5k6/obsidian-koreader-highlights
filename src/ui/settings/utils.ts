@@ -38,7 +38,10 @@ export async function pickPath(
     return picked || undefined;
   };
 
-  type ProviderResult = typeof UNAVAILABLE | { canceled?: boolean; filePaths?: string[] } | undefined;
+  type ProviderResult =
+    | typeof UNAVAILABLE
+    | { canceled?: boolean; filePaths?: string[] }
+    | undefined;
 
   const dialogOptions = {
     properties: properties as Array<string>,
@@ -52,7 +55,13 @@ export async function pickPath(
   const providers: Array<() => Promise<ProviderResult>> = [
     // Provider 1: window.electron (modern Electron API)
     async () => {
-      const anyWindow = window as unknown as { electron?: { showOpenDialog: Function } };
+      const anyWindow = window as unknown as {
+        electron?: {
+          showOpenDialog: (
+            opts: Record<string, unknown>,
+          ) => Promise<{ canceled?: boolean; filePaths?: string[] } | undefined>;
+        };
+      };
       if (anyWindow?.electron?.showOpenDialog) {
         return await anyWindow.electron.showOpenDialog(dialogOptions);
       }

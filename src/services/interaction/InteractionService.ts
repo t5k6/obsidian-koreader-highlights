@@ -1,6 +1,5 @@
 import type { TFile } from "obsidian";
 import type { NotePersistenceService } from "src/services/vault/NotePersistenceService";
-import type { StaleLocationSession } from "src/types";
 
 export type StaleLocationDecision = "merge-stale" | "create-new" | "skip-stale";
 
@@ -8,7 +7,7 @@ export type StaleLocationDecision = "merge-stale" | "create-new" | "skip-stale";
  * Abstraction layer between `services/` logic and `ui/` modal implementations.
  *
  * By injecting this interface instead of importing `InteractionModal`,
- * `RestoreBackupModal`, or `promptUtils` directly, service code remains
+ * `RestoreBackupModal`, or other UI components directly, service code remains
  * decoupled from the UI layer and testable without a full Obsidian environment.
  */
 export interface InteractionService {
@@ -25,16 +24,16 @@ export interface InteractionService {
 
   /**
    * Show a stale-location choice dialog.
-   * Supports an "apply to all" session.
+   * Returns the user's choice and whether "apply to all" was selected.
    */
   confirmStaleLocation(
     params: {
       title: string;
       message: string;
-      session: StaleLocationSession;
+      initialApplyToAll?: boolean;
     },
     signal?: AbortSignal,
-  ): Promise<StaleLocationDecision>;
+  ): Promise<{ choice: StaleLocationDecision; applyToAll: boolean }>;
 
   /**
    * Open the restore-backup modal for a given note file.

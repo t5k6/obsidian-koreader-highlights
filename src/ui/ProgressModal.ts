@@ -1,9 +1,13 @@
 import type { App } from "obsidian";
 import { Pathing } from "src/lib/pathing";
-import { BaseModal } from "./BaseModal";
+import { createButtonRow } from "src/ui/utils/modalComponents";
+import { PromiseModal } from "./PromiseModal";
 
-export class ProgressModal extends BaseModal<void> {
-  public statusEl!: HTMLElement;
+/**
+ * Modal that displays import progress with optional cancellation.
+ */
+export class ProgressModal extends PromiseModal<void> {
+  private statusEl!: HTMLElement;
   private progressEl: HTMLProgressElement | null = null;
   private spinnerEl: HTMLElement | null = null;
   private total: number | null = null;
@@ -11,57 +15,44 @@ export class ProgressModal extends BaseModal<void> {
   private baseTitle: string;
 
   constructor(app: App, title?: string) {
-    super(app, { title: title ?? "Importing Highlights and Notes" });
+    super(app);
     this.controller = new AbortController();
-    this.baseTitle = this.config.title;
+    this.baseTitle = title ?? "Importing Highlights and Notes";
   }
 
-  private ensureStatusEl(): void {
-    if (!this.statusEl) {
-      const ce: any = (this as any).contentEl;
-      if (ce && typeof ce.createEl === "function") {
-        this.statusEl = ce.createEl("p", { text: "" });
-      } else {
-        this.statusEl = document?.createElement?.("p") ?? ({} as any);
-      }
+  /**
+   * Sets the status text displayed in the progress modal.
+   */
+  public setStatus(text: string): void {
+    if (this.statusEl) {
+      this.statusEl.setText(text);
     }
-  }
-
-  private setStatus(text: string): void {
-    this.ensureStatusEl();
-    const el: any = this.statusEl as any;
-    if (el && typeof el.setText === "function") el.setText(text);
-    else if (el) el.textContent = text;
   }
 
   public get abortSignal(): AbortSignal {
     return this.controller.signal;
   }
 
-  protected renderContent(contentEl: HTMLElement): void {
-    if (this.titleEl && (this.titleEl as any).setText) {
-      (this.titleEl as any).setText(this.baseTitle);
-    }
-    if ((contentEl as any).createEl) {
-      this.statusEl = (contentEl as any).createEl("p", {
-        text: "Collecting files...",
-      });
-    } else {
-      this.statusEl = document?.createElement?.("p") ?? ({} as any);
-      if ("textContent" in (this.statusEl as any)) {
-        (this.statusEl as any).textContent = "Collecting files...";
-      }
-    }
+  onOpen(): void {
+    const { contentEl, titleEl } = this;
 
-    this.createButtonRow(contentEl, [
+    contentEl.empty();
+    titleEl.setText(this.baseTitle);
+
+    this.statusEl = contentEl.createEl("p", {
+      text: "Collecting files...",
+    });
+
+    createButtonRow(contentEl, [
       { text: "Cancel", warning: true, onClick: () => this.cancelAndAbort() },
     ]);
   }
 
-  protected onCleanup(): void {
+  onClose(): void {
     if (!this.controller.signal.aborted) {
       this.controller.abort();
     }
+    super.onClose();
   }
 
   private cancelAndAbort(): void {
@@ -89,9 +80,7 @@ export class ProgressModal extends BaseModal<void> {
       }
 
       // Reset title to base, as percentage is meaningless here.
-      if (this.titleEl && (this.titleEl as any).setText) {
-        (this.titleEl as any).setText(this.baseTitle);
-      }
+      this.titleEl.setText(this.baseTitle);
     } else {
       // Hide the spinner if it exists.
       if (this.spinnerEl) {
@@ -130,9 +119,7 @@ export class ProgressModal extends BaseModal<void> {
     if (this.progressEl && this.total !== null) {
       this.progressEl.value = completed;
       const percentage = Math.round((completed / this.total) * 100);
-      if (this.titleEl && (this.titleEl as any).setText) {
-        (this.titleEl as any).setText(`${this.baseTitle} (${percentage}%)`);
-      }
+      this.titleEl.setText(`${this.baseTitle} (${percentage}%)`);
     }
     if (currentFileOrMessage) {
       // If it's a path, show basename; otherwise show the message as-is

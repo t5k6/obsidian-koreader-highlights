@@ -1,6 +1,6 @@
 import type { App, Vault } from "obsidian";
 import type KoreaderImporterPlugin from "src/main";
-import type { InteractionService } from "src/services/ui/InteractionService";
+import type { InteractionService } from "src/services/interaction/InteractionService";
 import type { DuplicateHandlingSession, DuplicateMatch, IDuplicateHandlingModal } from "src/types";
 
 export const APP_TOKEN = Symbol("App");

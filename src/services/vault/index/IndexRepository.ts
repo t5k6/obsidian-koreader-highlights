@@ -284,6 +284,21 @@ export class IndexRepository {
     });
   }
 
+  /**
+   * Get all tracked vault paths from the index.
+   * Used to populate the in-memory path mirror on startup.
+   */
+  async getAllVaultPaths(): Promise<string[]> {
+    const concurrentDb = await this.getConcurrentDb();
+    return concurrentDb.execute((d: Database) => {
+      const q = {
+        sql: "SELECT vault_path FROM book_instances WHERE vault_path IS NOT NULL",
+        params: [] as const,
+      };
+      return executeTyped(d, q, RowMappers.vaultPath);
+    });
+  }
+
   // === Methods from SourceRepository ===
 
   /**

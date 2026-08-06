@@ -1,5 +1,5 @@
 import { Setting } from "obsidian";
-import { runAsyncAction } from "src/ui/utils/actionUtils";
+import { runAsyncOnButton } from "src/ui/utils/actionUtils";
 import { SettingsSection } from "../SettingsSection";
 
 export class ImportActionsSection extends SettingsSection {
@@ -9,7 +9,7 @@ export class ImportActionsSection extends SettingsSection {
       .setDesc("Scan for highlight files or import them into your vault.")
       .addButton((btn) => {
         btn.setButtonText("Scan Now").onClick(() =>
-          runAsyncAction(btn, () => this.plugin.triggerScan(), {
+          runAsyncOnButton(btn, () => this.plugin.triggerScan(), {
             inProgress: "Scanning…",
             original: "Scan Now",
           }),
@@ -20,7 +20,7 @@ export class ImportActionsSection extends SettingsSection {
           .setButtonText("Import Now")
           .setCta()
           .onClick(() =>
-            runAsyncAction(btn, () => this.plugin.triggerImport(), {
+            runAsyncOnButton(btn, () => this.plugin.triggerImport(), {
               inProgress: "Importing…",
               original: "Import Now",
             }),

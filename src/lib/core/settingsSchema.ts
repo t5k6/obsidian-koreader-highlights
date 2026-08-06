@@ -123,6 +123,7 @@ export const RawSettingsSchema = z
       .catch(() => BASE_DEFAULTS.scanTimeoutSeconds)
       .optional(),
     lastDeviceTimestamp: z.string().optional(),
+    defaultsVersion: z.coerce.number().int().min(0).optional(),
 
     // Nested blocks (optional + partial + strip)
     template: TemplateSchema.partial().optional(),
@@ -135,8 +136,6 @@ export const BASE_DEFAULTS: KoreaderHighlightImporterSettings = {
   koreaderScanPath: "",
   statsDbPathOverride: "",
   excludedFolders: [
-    ".adds",
-    ".kobo",
     "$RECYCLE.BIN",
     "System Volume Information",
     ".git",
@@ -144,7 +143,7 @@ export const BASE_DEFAULTS: KoreaderHighlightImporterSettings = {
     ".stfolder",
     ".stversions",
   ],
-  allowedFileTypes: ["epub", "pdf", "mobi", "cbz"],
+  allowedFileTypes: [],
   highlightsFolder: DEFAULT_HIGHLIGHTS_FOLDER,
   logToFile: false,
   logLevel: 1 as 0 | 1 | 2 | 3,
@@ -162,6 +161,7 @@ export const BASE_DEFAULTS: KoreaderHighlightImporterSettings = {
   backupRetentionDays: 30,
   maxBackupsPerNote: 5,
   scanTimeoutSeconds: 8,
+  defaultsVersion: 1,
   template: {
     useCustomTemplate: false,
     source: "vault",
@@ -232,6 +232,31 @@ export function normalizeSettings(raw: unknown): KoreaderHighlightImporterSettin
   merged.allowedFileTypes = Array.isArray(merged.allowedFileTypes)
     ? merged.allowedFileTypes.map((s) => String(s).toLowerCase())
     : [...BASE_DEFAULTS.allowedFileTypes];
+
+  // --- Defaults migration: v1 → v2 ---
+  // v1 excludedFolders included ".adds" and ".kobo" which prevented scanning KOReader's
+  // own home directory (e.g. .adds/koreader/ on Kobo). Remove them unconditionally
+  // because there is no valid use case for excluding the KOReader root.
+  // v1 allowedFileTypes default was ["epub", "pdf", "mobi", "cbz"] which silently dropped
+  // other formats (html, djvu, fb2, txt, azw3, cbr). Only migrate if the array exactly
+  // matches the old default (user-customized lists are preserved).
+  if ((merged.defaultsVersion ?? 0) < 2) {
+    // Remove .adds and .kobo from excludedFolders
+    merged.excludedFolders = merged.excludedFolders.filter(
+      (f) => f.toLowerCase() !== ".adds" && f.toLowerCase() !== ".kobo",
+    );
+
+    // If allowedFileTypes matches the old default, upgrade to allow-all
+    const OLD_ALLOWED_TYPES = ["epub", "pdf", "mobi", "cbz"];
+    if (
+      merged.allowedFileTypes.length === OLD_ALLOWED_TYPES.length &&
+      OLD_ALLOWED_TYPES.every((t, i) => merged.allowedFileTypes[i] === t)
+    ) {
+      merged.allowedFileTypes = [];
+    }
+
+    merged.defaultsVersion = 2;
+  }
 
   return merged;
 }

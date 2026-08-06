@@ -1,4 +1,5 @@
 import { sha1Hex } from "src/lib/core/crypto";
+import { normalizeUid } from "src/lib/core/uidRules";
 
 const BACKUP_FILENAME_RE_NEW =
   /^(?<safeBase>.+)-(?<uid>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})-(?<pathHash>[a-f0-9]{8})-(?<timestamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)\.md$/i;
@@ -39,10 +40,18 @@ export function parseBackupFilename(filename: string): ParsedBackupFilename | nu
       return null;
     }
 
+    // The filename regex is case-insensitive, so the captured UID may be
+    // non-canonical (uppercase/padded). Normalize it so backup grouping keys
+    // stay consistent with the canonical UIDs used everywhere else.
+    const uid = normalizeUid(newGroups.uid) ?? null;
+    if (!uid) {
+      return null;
+    }
+
     return {
       safeBase: newGroups.safeBase,
       pathHash: newGroups.pathHash,
-      uid: newGroups.uid,
+      uid,
       timestamp,
       format: "new",
     };

@@ -38,6 +38,7 @@ export class MergeHandler {
   private readonly log;
   private readonly modalQueue = new KeyedQueue();
   private readonly mergeQueue = new KeyedQueue();
+  private applyToAllCache: { choice: DuplicateChoice; applyToAll: boolean } | null = null;
 
   constructor(
     private app: App,
@@ -55,10 +56,16 @@ export class MergeHandler {
     this.log = this.loggingService.scoped("MergeHandler");
   }
 
+  /**
+   * Reset the internal apply-to-all cache (called between import runs).
+   */
+  public resetApplyToAllCache(): void {
+    this.applyToAllCache = null;
+  }
+
   async handleDuplicate(
     analysis: DuplicateMatch,
     bodyProvider: () => Promise<string>,
-    session: DuplicateHandlingSession,
     message?: string,
     opts?: { signal?: AbortSignal },
   ): Promise<Result<MergeActionResult, AppFailure>> {
@@ -74,10 +81,10 @@ export class MergeHandler {
       case "auto-merge":
         return this.executeAutoMerge(analysis, bodyProvider, opts);
       case "prompt-user":
-        return this.executeWithUserPrompt(analysis, bodyProvider, session, message, opts);
+        return this.executeWithUserPrompt(analysis, bodyProvider, message, opts);
       // ... other cases for future extensibility
       default:
-        return this.executeWithUserPrompt(analysis, bodyProvider, session, message, opts);
+        return this.executeWithUserPrompt(analysis, bodyProvider, message, opts);
     }
   }
 
@@ -106,7 +113,6 @@ export class MergeHandler {
   private async executeWithUserPrompt(
     analysis: DuplicateMatch,
     bodyProvider: () => Promise<string>,
-    session: DuplicateHandlingSession,
     message?: string,
     opts?: { signal?: AbortSignal },
   ): Promise<Result<MergeActionResult, AppFailure>> {
@@ -115,7 +121,7 @@ export class MergeHandler {
       ? promptResult.value
       : message || "Duplicate detected – choose an action";
 
-    const choice = await this.promptUser(analysis, session, promptMessage);
+    const choice = await this.promptUser(analysis, promptMessage);
 
     switch (choice) {
       case "replace": {
@@ -157,15 +163,11 @@ export class MergeHandler {
     }
   }
 
-  private async promptUser(
-    analysis: DuplicateMatch,
-    session: DuplicateHandlingSession,
-    message: string,
-  ): Promise<DuplicateChoice> {
+  private async promptUser(analysis: DuplicateMatch, message: string): Promise<DuplicateChoice> {
     return this.modalQueue.run("duplicate-modal", async () => {
-      // Check session-level "apply to all" first (existing behavior)
-      if (session.applyToAll && session.choice) {
-        return session.choice;
+      // Check internal apply-to-all cache first
+      if (this.applyToAllCache?.applyToAll && this.applyToAllCache?.choice) {
+        return this.applyToAllCache.choice;
       }
 
       // Check global silent import setting
@@ -177,14 +179,14 @@ export class MergeHandler {
         return strategy;
       }
 
-      // Fallback to modal (existing behavior)
+      // Fallback to modal
+      const session: DuplicateHandlingSession = { applyToAll: false, choice: null };
       const modal = this.modalFactory(this.app, analysis, message, session);
       const res = await modal.openAndGetChoice();
       const choice = res.choice ?? "skip";
 
-      if (!session.applyToAll && res.applyToAll) {
-        session.applyToAll = true;
-        session.choice = choice;
+      if (res.applyToAll) {
+        this.applyToAllCache = { choice, applyToAll: true };
       }
       return choice;
     });

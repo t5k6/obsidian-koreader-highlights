@@ -1,8 +1,11 @@
 import { type App, Notice, Setting } from "obsidian";
 import type { FrontmatterSettings } from "../types";
-import { BaseModal } from "./BaseModal";
+import { PromiseModal } from "./PromiseModal";
 
-export class FrontmatterFieldModal extends BaseModal<FrontmatterSettings> {
+/**
+ * Modal for managing which frontmatter fields are enabled/disabled.
+ */
+export class FrontmatterFieldModal extends PromiseModal<FrontmatterSettings> {
   private currentSettings!: FrontmatterSettings;
   private fieldStates: Record<string, boolean> = {};
   private readonly fieldOptions = [
@@ -28,14 +31,13 @@ export class FrontmatterFieldModal extends BaseModal<FrontmatterSettings> {
     app: App,
     private initialSettings: FrontmatterSettings,
   ) {
-    super(app, {
-      title: "Manage Frontmatter Fields",
-      className: "koreader-frontmatter-modal",
-      ariaLabel: "Manage Frontmatter Fields",
-    });
+    super(app);
   }
 
-  protected renderContent(contentEl: HTMLElement): void {
+  onOpen(): void {
+    const { contentEl, titleEl } = this;
+    titleEl.setText("Manage Frontmatter Fields");
+
     // Deep copy to avoid mutating settings until save.
     this.currentSettings = JSON.parse(JSON.stringify(this.initialSettings));
 
@@ -46,11 +48,11 @@ export class FrontmatterFieldModal extends BaseModal<FrontmatterSettings> {
 
     contentEl.setAttribute("aria-labelledby", "frontmatter-title");
 
-    const titleEl = contentEl.createEl("h3", {
+    const titleEl2 = contentEl.createEl("h3", {
       text: "Manage Frontmatter Fields",
       cls: "frontmatter-title",
     });
-    titleEl.id = "frontmatter-title";
+    titleEl2.id = "frontmatter-title";
 
     contentEl.createEl("p", {
       text: "These settings control which metadata fields appear in your highlight notes. Check a field to EXCLUDE it from generated frontmatter.",
@@ -77,20 +79,19 @@ export class FrontmatterFieldModal extends BaseModal<FrontmatterSettings> {
     const renderCustomFields = () => {
       fieldsContainer.empty();
 
-      this.currentSettings.customFields.forEach((field, index) => {
-        // Keep a reference to the created Setting so we can remove its element directly
-        const setting = new Setting(fieldsContainer).setName(field);
-        setting.addButton((button) =>
+      for (const field of this.currentSettings.customFields) {
+        new Setting(fieldsContainer).setName(field).addButton((button) =>
           button
             .setIcon("trash")
-            .setTooltip("Remove field")
+            .setTooltip(`Remove ${field}`)
             .onClick(() => {
-              this.currentSettings.customFields.splice(index, 1);
-              // Remove the parent Setting element directly from the DOM
-              setting.settingEl.remove();
+              this.currentSettings.customFields = this.currentSettings.customFields.filter(
+                (f) => f !== field,
+              );
+              renderCustomFields();
             }),
         );
-      });
+      }
     };
 
     renderCustomFields();
@@ -152,8 +153,10 @@ export class FrontmatterFieldModal extends BaseModal<FrontmatterSettings> {
       .addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.cancel()));
 
     // Set focus to first control
-    const firstToggle = contentEl.querySelector('input[type="checkbox"]') as HTMLElement;
-    if (firstToggle) firstToggle.focus();
+    requestAnimationFrame(() => {
+      const firstToggle = contentEl.querySelector('input[type="checkbox"]') as HTMLElement;
+      if (firstToggle) firstToggle.focus();
+    });
   }
 
   private handleSave() {

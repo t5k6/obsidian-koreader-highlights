@@ -39,7 +39,8 @@ export class FormattingSettingsSection extends SettingsSection {
 
     addListSetting(
       "Excluded folders",
-      "Comma-separated list of folder names to ignore during scans.",
+      "Comma-separated folder names to skip while scanning your KOReader device. " +
+        "Hidden folders are scanned unless listed here. Do not exclude .adds on Kobo devices.",
       ".git, .stfolder",
       () => settings.excludedFolders,
       (v) => {
@@ -49,7 +50,7 @@ export class FormattingSettingsSection extends SettingsSection {
 
     addListSetting(
       "Allowed file types",
-      "Process highlights for these book types only.",
+      "Optional: Restrict scanning to specific book types (e.g. epub, pdf). Leave empty to import all KOReader metadata files.",
       "epub, pdf, mobi",
       () => settings.allowedFileTypes,
       (v) => {
@@ -65,8 +66,9 @@ export class FormattingSettingsSection extends SettingsSection {
       .addToggle((toggle) => {
         toggle.setValue(settings.useCustomFileNameTemplate).onChange(async (value) => {
           settings.useCustomFileNameTemplate = value;
-          // Trigger reload to show/hide the dependent setting below
-          await this.saveAndReload();
+          // Re-render this section to show/hide the dependent setting
+          await this.plugin.saveSettings();
+          this.rerenderContent();
         });
       });
 
@@ -165,7 +167,9 @@ export class FormattingSettingsSection extends SettingsSection {
       .addToggle((t) =>
         t.setValue(settings.silentImport).onChange(async (v) => {
           settings.silentImport = v;
-          await this.saveAndReload();
+          // Re-render this section to show/hide the strategy dropdown
+          await this.plugin.saveSettings();
+          this.rerenderContent();
         }),
       );
 
@@ -183,19 +187,26 @@ export class FormattingSettingsSection extends SettingsSection {
             .onChange((v) => {
               settings.defaultMergeStrategy = v as "merge" | "replace" | "skip";
               this.debouncedSave();
+              syncWarning();
             }),
         );
 
-      // Add warning for dangerous "replace" strategy
-      if (settings.defaultMergeStrategy === "replace") {
-        const warningEl = strategySetting.descEl.createDiv({
-          cls: "setting-item-description koreader-setting-validation",
-        });
-        warningEl.style.color = "var(--text-error)";
-        warningEl.setText(
-          "⚠️ Warning: 'Replace' will overwrite any local edits you've made to notes.",
-        );
-      }
+      // Create warning element unconditionally and toggle it based on strategy
+      const warningEl = strategySetting.descEl.createDiv({
+        cls: "setting-item-description koreader-setting-validation",
+      });
+      warningEl.style.color = "var(--text-error)";
+      const syncWarning = () => {
+        if (settings.defaultMergeStrategy === "replace") {
+          warningEl.setText(
+            "⚠️ Warning: 'Replace' will overwrite any local edits you've made to notes.",
+          );
+          warningEl.style.display = "";
+        } else {
+          warningEl.style.display = "none";
+        }
+      };
+      syncWarning(); // Initial state
     }
 
     new Setting(containerEl)

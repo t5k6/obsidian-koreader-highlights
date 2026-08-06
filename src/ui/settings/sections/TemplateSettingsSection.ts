@@ -7,7 +7,7 @@ import type { TemplateManager } from "src/services/parsing/TemplateManager";
 import type { DebouncedFn, TemplateDefinition } from "src/types";
 import { InteractionModal } from "src/ui/InteractionModal";
 import { TemplatePreviewModal } from "src/ui/TemplatePreviewModal";
-import { runAsyncAction } from "src/ui/utils/actionUtils";
+import { runAsyncOnButton } from "src/ui/utils/actionUtils";
 import { SettingsSection } from "../SettingsSection";
 import { FolderSuggest } from "../suggesters/FolderSuggester";
 
@@ -35,8 +35,9 @@ export class TemplateSettingsSection extends SettingsSection {
       }),
     );
     this.registerEvent(
-      this.app.vault.on("rename", (_, oldPath) => {
+      this.app.vault.on("rename", (file, oldPath) => {
         this.invalidateOnMatch(oldPath);
+        this.invalidateOnMatch(file.path);
       }),
     );
   }
@@ -57,8 +58,9 @@ export class TemplateSettingsSection extends SettingsSection {
           } else {
             template.selectedTemplate = "default";
           }
-          // Important: Reload to show/hide subsequent fields
-          await this.saveAndReload();
+          // Re-render this section to show/hide subsequent fields
+          await this.plugin.saveSettings();
+          this.rerenderContent();
         });
       });
 
@@ -71,14 +73,15 @@ export class TemplateSettingsSection extends SettingsSection {
             .setPlaceholder(`Default: ${DEFAULT_TEMPLATES_FOLDER}`)
             .setValue(template.templateDir);
 
-          new FolderSuggest(this.app, search.inputEl);
+          this.own(new FolderSuggest(this.app, search.inputEl));
 
           search.inputEl.addEventListener("blur", async () => {
             const normalized = Pathing.toVaultPath(search.getValue());
             template.templateDir = normalized;
             this.templateManager.customTemplateFilesCache = null;
-            // Reload to update the dropdown cache based on new folder
-            await this.saveAndReload();
+            // Re-render this section to update the dropdown
+            await this.plugin.saveSettings();
+            this.rerenderContent();
           });
         });
 
@@ -118,7 +121,7 @@ export class TemplateSettingsSection extends SettingsSection {
           .setButtonText("Preview")
           .setDisabled(!template.selectedTemplate)
           .onClick(() =>
-            runAsyncAction(btn, () => this.showPreviewModal(template.selectedTemplate, true), {
+            runAsyncOnButton(btn, () => this.showPreviewModal(template.selectedTemplate, true), {
               inProgress: "Opening...",
             }),
           );
@@ -142,14 +145,14 @@ export class TemplateSettingsSection extends SettingsSection {
       dropdownSetting
         .addButton((btn) =>
           btn.setButtonText("Preview").onClick(() =>
-            runAsyncAction(btn, () => this.showPreviewModal(template.selectedTemplate, false), {
+            runAsyncOnButton(btn, () => this.showPreviewModal(template.selectedTemplate, false), {
               inProgress: "Opening...",
             }),
           ),
         )
         .addButton((btn) =>
           btn.setButtonText("Create from Built-in...").onClick(() =>
-            runAsyncAction(btn, () => this.handleCreateFromBuiltIn(), {
+            runAsyncOnButton(btn, () => this.handleCreateFromBuiltIn(), {
               inProgress: "Creating...",
             }),
           ),
@@ -201,7 +204,7 @@ export class TemplateSettingsSection extends SettingsSection {
     } finally {
       this.templateManager.customTemplateFilesLoading = false;
     }
-    this.plugin.settingTab.display();
+    this.rerenderContent();
   }
 
   private async showPreviewModal(templateId: string, isCustom: boolean) {
@@ -229,17 +232,49 @@ export class TemplateSettingsSection extends SettingsSection {
       }
       definition = builtIn;
     }
-    new TemplatePreviewModal(this.app, templateManager, definition).open();
+    const modal = new TemplatePreviewModal(this.app, templateManager, definition);
+    const saved = await modal.openAndAwaitResult();
+    if (saved) {
+      this.rerenderContent();
+    }
+  }
+
+  private isInsideFolder(path: string, folder: string): boolean {
+    if (!folder) return false;
+    // The `path` argument is already a vault path from the vault event.
+    // Only normalize the folder to handle relative/absolute differences.
+    const normalizedFolder = Pathing.toVaultPath(folder);
+    if (!normalizedFolder) return false;
+    return path === normalizedFolder || path.startsWith(`${normalizedFolder}/`);
   }
 
   private invalidateOnMatch(changedPath: string): void {
     const folder = Pathing.toVaultPath(this.plugin.settings.template.templateDir);
-    if (changedPath.startsWith(folder)) {
+    if (this.isInsideFolder(changedPath, folder)) {
       this.templateManager.customTemplateFilesCache = null;
-      // Trigger a re-render to update the dropdown
-      this.plugin.settingTab.display();
+      // Debounce rerender to avoid storms during batch operations
+      this.deferredRerender();
     }
   }
+
+  // Debounce vault event storms: batch create/delete/rename events
+  private readonly deferredRerender: (() => void) & { cancel: () => void } = (() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const fn = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        this.rerenderContent();
+      }, 100);
+    };
+    fn.cancel = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    return fn as typeof fn & { cancel: () => void };
+  })();
 
   private async handleCreateFromBuiltIn(): Promise<void> {
     const selectedBuiltInId = this.plugin.settings.template.selectedTemplate || "default";
@@ -261,6 +296,10 @@ export class TemplateSettingsSection extends SettingsSection {
     if (!newTemplateName?.trim()) return;
 
     const sanitizedName = newTemplateName.replace(/[\\/:*?"<>|]+/g, "").trim();
+    if (!sanitizedName) {
+      new Notice("Enter a valid template name.");
+      return;
+    }
     const finalFileName = sanitizedName.endsWith(".md") ? sanitizedName : `${sanitizedName}.md`;
     const templateDir = Pathing.toVaultPath(this.plugin.settings.template.templateDir);
     const newTemplatePath = Pathing.joinVaultPath(templateDir, finalFileName);
@@ -284,7 +323,8 @@ export class TemplateSettingsSection extends SettingsSection {
       new Notice(`Template created: ${newTemplatePath}`);
       this.plugin.settings.template.useCustomTemplate = true;
       this.plugin.settings.template.selectedTemplate = newTemplatePath;
-      await this.plugin.saveSettings(true);
+      await this.plugin.saveSettings();
+      this.rerenderContent();
     } catch (e) {
       console.error(e);
       new Notice("Error creating template file. Check the console for details.");

@@ -166,7 +166,7 @@ The repository layout encodes the architecture.
   - `services/device/` — KOReader device discovery and validation
   - `services/parsing/` — Hybrid services that combine `lib` logic with file access (`TemplateManager`, `NoteEditorService`)
   - `services/command/` — Command registration and execution (`CommandManager`)
-  - `services/ui/` — Shell services focused on UI integration (`IndexRebuildStatusService`, `notificationUtils`)
+  - `services/interaction/` — Shell services focused on user interaction and UI bridge (`InteractionService`, `IndexRebuildStatusService`, `notificationUtils`, `progress`)
   - `services/MigrationManager.ts` — Multi‑phase data migration engine (moved from `core/` per architectural audit)
   - `services/PluginDataStore.ts` — Persisted settings I/O (moved from `core/` per architectural audit)
 
@@ -482,25 +482,47 @@ sequenceDiagram
 Note file paths are volatile. Safe merging requires a stable identity and a known "base" version.
 
 **Solution**
-`NotePersistenceService` centralizes identity and history:
+`NotePersistenceService` centralizes identity and history around the **`kohl-uid`** — a stable, path‑independent identity stored in every note's frontmatter. (See [kohl_uid.md](./kohl_uid.md) for the full report on how it is used and why it is needed.)
 
 1. **Identity (`kohl-uid`)**
-   - Stored in frontmatter.
-   - Serves as ground truth, decoupled from path/filename.
+   - An **RFC 4122 UUID v4**, generated from `crypto.getRandomValues` by `lib/core/uidRules.ts` and stored in frontmatter under `KOHL_UID_KEY` (`src/constants.ts`).
+   - **Canonicalized on every read**: `lib/core/uidRules.ts` normalizes values via `normalizeUid()` (trim + lowercase + validate), so whitespace/case variants resolve to the same identity, snapshot filename, and lock key.
+   - Serves as ground truth, decoupled from path/filename. Only values that normalize to a well‑formed v4 UUID are accepted; anything else is treated as "no UID" and gets a fresh one on the next `ensureId()`.
+   - `NotePersistenceService` is the **single authority** for UIDs (`tryGetId`, `ensureId`, `assignNewId`); `lib/` provides only pure helpers.
 
 2. **History (Snapshots)**
-   - After each successful merge/import, full note content is stored under its `kohl-uid`.
+   - After each successful merge/import, full note content is stored under its `kohl-uid` as `snapshots/<uid>.md`.
    - This snapshot is the "Base" for the next 3‑way merge.
+   - Because snapshots are keyed by UID (not path), renames and folder moves never break the merge history.
 
-3. **Atomicity**
-   - UID updates and snapshot file operations are performed atomically.
-   - Example: on UID collision resolution, snapshot moves happen before frontmatter updates, so the Chain of Trust is never inconsistent.
+3. **Backups**
+   - New‑format backup filenames embed the UID (`<safeBase>-<uid>-<pathHash>-<timestamp>.md`), so retention grouping and restore survive folder moves that would change the path hash (`backupCore.backupGroupKey()` prefers UID over path hash).
+
+4. **Ordered Writes & Rollback**
+   - UID updates and snapshot file operations are individually atomic and deliberately ordered — not a single transaction.
+   - Example: on UID collision resolution (`assignNewId`), snapshot moves happen before the frontmatter commit, and the new snapshot is rolled back if the commit fails. A crash between the two writes may leave a harmless orphaned snapshot, which conservative GC reclaims.
+
+5. **Orphan Detection (GC)**
+   - `VaultBookScanner.getAllActiveUids()` / `isUidActive()` enumerate canonical UIDs across the configured highlights folder.
+   - `collectOrphanedSnapshots()` deletes snapshots whose **canonical** UID is no longer active (filenames are normalized before comparison); `IndexCoordinator.handleDelete()` triggers an eager `deleteSnapshotIfOrphaned()` on note deletion.
+   - GC is scoped to the configured highlights folder — a note moved outside it is no longer considered managed.
+
+**Lifecycle** (creation, reading, reassignment, GC, migrations) is covered in detail in [kohl_uid.md](./kohl_uid.md). Key flows:
+- **Create** — `ensureId()` is **race‑safe**: it acquires the per‑file lock and re‑reads the UID inside it before assigning, so concurrent callers never assign two different UIDs to the same note. Called on note creation (`createNoteAtomically` uses the already‑locked `ensureIdLocked`), merge pre‑flight (`MergeHandler`), and the `1.3.0-backfill-uids` migration.
+- **Read** — `tryGetId()` (metadata cache) and `NoteEditorService.extractUid()` (scan paths).
+- **Reassign** — `assignNewId()` on UID collisions (`1.3.0-resolve-uid-collisions` keeps the oldest note by `ctime` and reassigns the rest).
+- **Migrate** — `1.3.0-rename-snapshots-to-uid` renames legacy path‑hash snapshots to `<uid>.md`; `1.4.5-embed-uid-in-legacy-backup-filenames` embeds UIDs into legacy backup filenames.
 
 **Key Files**
 
-- `src/services/vault/NotePersistenceService.ts`
-- `src/lib/snapshotCore.ts`
-- `src/lib/core/uidRules.ts`
+- `src/services/vault/NotePersistenceService.ts` — UID/snapshot authority
+- `src/lib/snapshotCore.ts` — snapshot naming, integrity, backup filename generation
+- `src/lib/core/uidRules.ts` — UUID v4 generation, canonicalization (`normalizeUid`), validation, frontmatter extraction/update
+- `src/lib/backupCore.ts` — backup filename parsing and UID‑based grouping
+- `src/services/vault/VaultBookScanner.ts` — active‑UID enumeration for GC
+- `src/services/vault/index/IndexCoordinator.ts` — eager orphan cleanup on deletion
+- `src/services/MigrationManager.ts` — UID backfill/rename/collision/backup migrations
+- `src/constants.ts` — `KOHL_UID_KEY`
 
 ### 8.2 Lua Parser & Performance Optimization
 

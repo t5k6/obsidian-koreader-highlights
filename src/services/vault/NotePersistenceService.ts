@@ -11,6 +11,7 @@ import { err, isErr, ok, type Result } from "src/lib/core/result";
 import {
   extractUidFromFrontmatter,
   generateUid as genUid,
+  normalizeUid,
   updateUidFrontmatter,
   validateUid,
 } from "src/lib/core/uidRules";
@@ -27,8 +28,8 @@ import {
   verifySnapshotIntegrity,
 } from "src/lib/snapshotCore";
 import type { ImportWarning } from "src/services/import/types";
+import { notifyOnFsError } from "src/services/interaction/notificationUtils";
 import type { NoteEditorService } from "src/services/parsing/NoteEditorService";
-import { notifyOnFsError } from "src/services/ui/notificationUtils";
 import type { NoteUpdater } from "src/types";
 import type { FileSystemService } from "../FileSystemService";
 import type { LoggingService } from "../LoggingService";
@@ -134,11 +135,21 @@ export class NotePersistenceService {
   }
 
   public async ensureId(file: TFile): Promise<Result<string, AppFailure>> {
+    return this.withFileLock(file, () => this.ensureIdLocked(file));
+  }
+
+  /**
+   * Reads and, if needed, assigns a UID while the caller already holds the
+   * file lock. Re-reading inside the lock closes the race where two concurrent
+   * callers could both observe "no UID" and assign different values to the
+   * same note.
+   */
+  private async ensureIdLocked(file: TFile): Promise<Result<string, AppFailure>> {
     const existingUid = this.tryGetId(file);
     if (validateUid(existingUid)) {
       return ok(existingUid);
     }
-    return this.assignNewId(file, existingUid);
+    return this.assignNewIdUnlocked(file, existingUid);
   }
 
   public async assignNewId(
@@ -146,57 +157,65 @@ export class NotePersistenceService {
     oldUid?: string,
     opts?: { targetUid?: string },
   ): Promise<Result<string, AppFailure>> {
-    return this.withFileLock(file, async () => {
-      const newUid = opts?.targetUid ?? this.generateUid();
+    return this.withFileLock(file, () => this.assignNewIdUnlocked(file, oldUid, opts));
+  }
 
-      if (!oldUid || oldUid === newUid) {
-        // Pass through targetUid for idempotency
-        return this.updateFrontmatterUid(file, newUid);
+  /**
+   * The UID-reassignment implementation. Assumes the caller already holds the
+   * file lock (via `assignNewId` or `ensureIdLocked`) so the read-check and
+   * the write are atomic with respect to the note.
+   */
+  private async assignNewIdUnlocked(
+    file: TFile,
+    oldUid?: string,
+    opts?: { targetUid?: string },
+  ): Promise<Result<string, AppFailure>> {
+    const newUid = opts?.targetUid ?? this.generateUid();
+
+    if (!oldUid || oldUid === newUid) {
+      // Pass through targetUid for idempotency
+      return this.updateFrontmatterUid(file, newUid);
+    }
+
+    return this.withTwoSnapshotLocks(oldUid, newUid, async () => {
+      const status = await this.checkMigrationStatus(oldUid, newUid);
+
+      if (status.oldExists && !status.newExists) {
+        const read = await this.readSnapshot(oldUid);
+        if (isErr(read)) return err(read.error as AppFailure);
+
+        const write = await this.writeSnapshot(newUid, read.value);
+        if (isErr(write)) return err(write.error as AppFailure);
+      } else if (!status.oldExists) {
+        this.log.warn(
+          `assignNewId: No snapshot for old UID ${oldUid}; proceeding without baseline.`,
+        );
       }
 
-      return this.withTwoSnapshotLocks(oldUid, newUid, async () => {
-        const status = await this.checkMigrationStatus(oldUid, newUid);
+      const commit = await this.updateFrontmatterUid(file, newUid);
 
+      // If frontmatter update fails, roll back any newly-created snapshot.
+      if (isErr(commit)) {
         if (status.oldExists && !status.newExists) {
-          const read = await this.readSnapshot(oldUid);
-          if (isErr(read)) return err(read.error as AppFailure);
+          const rb = await this.removeSnapshot(newUid);
+          if (isErr(rb)) {
+            this.log.error(`CRITICAL: Rollback failed for ${newUid} after commit error.`, rb.error);
+          }
+        }
+        return commit;
+      }
 
-          const write = await this.writeSnapshot(newUid, read.value);
-          if (isErr(write)) return err(write.error as AppFailure);
-        } else if (!status.oldExists) {
+      if (status.oldExists) {
+        const rm = await this.removeSnapshot(oldUid);
+        if (isErr(rm)) {
           this.log.warn(
-            `assignNewId: No snapshot for old UID ${oldUid}; proceeding without baseline.`,
+            `assignNewId: Succeeded, but failed to clean up old snapshot ${oldUid}.`,
+            rm.error,
           );
         }
+      }
 
-        const commit = await this.updateFrontmatterUid(file, newUid);
-
-        // If frontmatter update fails, roll back any newly-created snapshot.
-        if (isErr(commit)) {
-          if (status.oldExists && !status.newExists) {
-            const rb = await this.removeSnapshot(newUid);
-            if (isErr(rb)) {
-              this.log.error(
-                `CRITICAL: Rollback failed for ${newUid} after commit error.`,
-                rb.error,
-              );
-            }
-          }
-          return commit;
-        }
-
-        if (status.oldExists) {
-          const rm = await this.removeSnapshot(oldUid);
-          if (isErr(rm)) {
-            this.log.warn(
-              `assignNewId: Succeeded, but failed to clean up old snapshot ${oldUid}.`,
-              rm.error,
-            );
-          }
-        }
-
-        return ok(newUid);
-      });
+      return ok(newUid);
     });
   }
 
@@ -618,7 +637,9 @@ export class NotePersistenceService {
     return this.withFileLock(targetFile, async () => {
       signal?.throwIfAborted();
 
-      const uidResult = await this.ensureId(targetFile);
+      // The file lock is already held: use the locked variant to avoid
+      // re-entering the queue and to re-check the UID under the lock.
+      const uidResult = await this.ensureIdLocked(targetFile);
       if (isErr(uidResult)) return err(uidResult.error);
       const uid = uidResult.value;
 
@@ -787,8 +808,11 @@ export class NotePersistenceService {
 
       const orphansToDelete = snapshotFiles.filter((fileName) => {
         if (!fileName.endsWith(".md")) return false;
-        const uid = fileName.slice(0, -3); // remove .md
-        return validateUid(uid) && !activeUids.has(uid);
+        // Normalize the filename before comparing to the (canonical) active
+        // UID set, so snapshots written with a non-canonical value in the past
+        // are not falsely treated as orphaned.
+        const uid = normalizeUid(fileName.slice(0, -3)); // remove .md
+        return uid !== undefined && !activeUids.has(uid);
       });
 
       if (orphansToDelete.length === 0) {

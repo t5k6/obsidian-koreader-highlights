@@ -331,7 +331,7 @@ function getStatusRank(status?: string): number {
 export function mergeNormalizedMetadata(
   base: NormalizedMetadata,
   incoming: NormalizedMetadata,
-  settings: FrontmatterSettings,
+  _settings: FrontmatterSettings,
 ): NormalizedMetadata {
   const merged = { ...incoming };
 

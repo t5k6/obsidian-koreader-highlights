@@ -119,7 +119,7 @@ export function splitAndTrim(s: string, separator: string | RegExp): string[] {
  */
 export function safeStringify(obj: unknown, space: number | string = 2): string {
   const seen = new WeakSet();
-  const replacer = (key: string, value: unknown) => {
+  const replacer = (_key: string, value: unknown) => {
     if (typeof value === "object" && value !== null) {
       if (seen.has(value)) {
         return "[Circular Reference]";

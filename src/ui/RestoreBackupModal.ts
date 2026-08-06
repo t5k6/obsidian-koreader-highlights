@@ -1,14 +1,16 @@
 import { type App, Notice, type TFile } from "obsidian";
 import { isErr } from "src/lib/core/result";
 import type { BackupInfo, NotePersistenceService } from "src/services/vault/NotePersistenceService";
-import { BaseModal } from "./BaseModal";
+import { createButtonRow } from "src/ui/utils/modalComponents";
+import { InteractionModal } from "./InteractionModal";
+import { PromiseModal } from "./PromiseModal";
 import { SuggestionList } from "./SuggestionList";
 
 export interface RestoreBackupModalResult {
   backupPath: string;
 }
 
-export class RestoreBackupModal extends BaseModal<RestoreBackupModalResult> {
+export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
   private suggestionList: SuggestionList<BackupInfo> | null = null;
   private previewEl: HTMLElement | null = null;
   private selectedBackup: BackupInfo | null = null;
@@ -18,18 +20,16 @@ export class RestoreBackupModal extends BaseModal<RestoreBackupModalResult> {
     private persistenceService: NotePersistenceService,
     private targetFile: TFile,
   ) {
-    super(app, {
-      title: "Restore Note from Backup",
-      className: "restore-backup-modal",
-      ariaLabel: "Restore note from backup dialog",
-      enableEscape: true,
-      enableEnter: true,
-      focusOnOpen: true,
-      preventMultipleResolve: true,
-    });
+    super(app);
   }
 
-  protected renderContent(contentEl: HTMLElement): void {
+  onOpen(): void {
+    const { contentEl, titleEl } = this;
+    contentEl.empty();
+    titleEl.setText("Restore Note from Backup");
+    contentEl.addClass("restore-backup-modal");
+    contentEl.setAttr("aria-label", "Restore note from backup dialog");
+
     // Create header
     const headerEl = contentEl.createDiv({ cls: "modal-header" });
     headerEl.createEl("h3", { text: "Select a backup to restore" });
@@ -97,7 +97,7 @@ export class RestoreBackupModal extends BaseModal<RestoreBackupModalResult> {
     // Create footer with buttons
     const footerEl = contentEl.createDiv({ cls: "modal-footer" });
 
-    this.createButtonRow(footerEl, [
+    createButtonRow(footerEl, [
       {
         text: "Cancel",
         onClick: () => this.cancel(),
@@ -116,8 +116,42 @@ export class RestoreBackupModal extends BaseModal<RestoreBackupModalResult> {
       },
     ]);
 
+    // Activate keyboard navigation for the suggestion list
+    this.suggestionList.activate();
+
+    // Register Enter key
+    this.scope.register([], "Enter", () => {
+      if (this.selectedBackup) {
+        this.handleRestore();
+      }
+      return false;
+    });
+
+    // Set initial focus
+    requestAnimationFrame(() => {
+      const focusable = this.contentEl.querySelector<HTMLElement>(
+        'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex="0"]',
+      );
+      if (focusable) {
+        focusable.focus();
+      } else {
+        this.contentEl.focus();
+      }
+    });
+
     // Load backups
     this.loadBackups();
+  }
+
+  onClose(): void {
+    if (this.suggestionList) {
+      this.suggestionList.deactivate();
+      this.suggestionList.unload();
+      this.suggestionList = null;
+    }
+    this.previewEl = null;
+    this.selectedBackup = null;
+    super.onClose();
   }
 
   private async loadBackups(): Promise<void> {
@@ -233,71 +267,16 @@ export class RestoreBackupModal extends BaseModal<RestoreBackupModalResult> {
   }
 
   private async showConfirmationDialog(): Promise<boolean> {
-    return new Promise((resolve) => {
-      const modal = new BaseModal(this.app, {
-        title: "Confirm Restore",
-        className: "restore-confirmation-modal",
-        ariaLabel: "Confirm restore dialog",
-        enableEscape: true,
-        enableEnter: true,
-        focusOnOpen: true,
-        preventMultipleResolve: true,
-        render: (contentEl) => {
-          const header = contentEl.createDiv({ cls: "confirmation-header" });
-          header.createEl("h3", { text: "Restore from Backup" });
-          header.createEl("p", {
-            text: "This will overwrite the current content of the note with the selected backup.",
-            cls: "confirmation-warning",
-          });
-
-          const details = contentEl.createDiv({ cls: "confirmation-details" });
-          details.createEl("p", {
-            text: `Backup: ${this.selectedBackup?.formattedTime}`,
-            cls: "confirmation-detail",
-          });
-          details.createEl("p", {
-            text: `File: ${this.targetFile.basename}`,
-            cls: "confirmation-detail",
-          });
-
-          const footer = contentEl.createDiv({ cls: "confirmation-footer" });
-          this.createButtonRow(footer, [
-            {
-              text: "Cancel",
-              onClick: () => {
-                modal.close();
-                resolve(false);
-              },
-              icon: "x",
-              cta: false,
-              warning: false,
-            },
-            {
-              text: "Restore",
-              onClick: () => {
-                modal.close();
-                resolve(true);
-              },
-              icon: "history",
-              cta: true,
-              warning: true,
-            },
-          ]);
-        },
-      });
-
-      modal.openAndAwaitResult().then((result) => {
-        resolve(result != null);
-      });
+    return InteractionModal.confirm(this.app, {
+      title: "Confirm Restore",
+      message: [
+        "This will overwrite the current content of the note with the selected backup.",
+        "",
+        `Backup: ${this.selectedBackup?.formattedTime}`,
+        `File: ${this.targetFile.basename}`,
+      ].join("\n"),
+      ctaText: "Restore",
+      cancelText: "Cancel",
     });
-  }
-
-  protected onCleanup(): void {
-    if (this.suggestionList) {
-      this.suggestionList.unload();
-      this.suggestionList = null;
-    }
-    this.previewEl = null;
-    this.selectedBackup = null;
   }
 }

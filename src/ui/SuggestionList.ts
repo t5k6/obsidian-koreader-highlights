@@ -36,6 +36,7 @@ export class SuggestionList<T> extends Component {
   private selectedIndex = -1;
   private itemEls: HTMLElement[] = [];
   private scope: Scope;
+  private scopeActive = false;
 
   constructor(
     private app: App,
@@ -87,22 +88,26 @@ export class SuggestionList<T> extends Component {
   }
 
   /**
-   * Activate this list (push keyboard scope)
+   * Activate this list (push keyboard scope). Idempotent.
    */
   activate(): void {
+    if (this.scopeActive) return;
     this.app.keymap.pushScope(this.scope);
+    this.scopeActive = true;
   }
 
   /**
-   * Deactivate this list (pop keyboard scope)
+   * Deactivate this list (pop keyboard scope). Idempotent.
    */
   deactivate(): void {
+    if (!this.scopeActive) return;
     this.app.keymap.popScope(this.scope);
+    this.scopeActive = false;
   }
 
   onunload(): void {
+    this.deactivate();
     this.clear();
-    // Scope cleanup happens automatically via Component lifecycle
   }
 
   public showEmpty(message: string): void {

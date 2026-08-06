@@ -11,6 +11,7 @@ import type { CacheManager, IterableCache } from "src/lib/cache";
 
 import { isAbortError } from "src/lib/concurrency";
 import { isErr, wrapResult } from "src/lib/core/result";
+import { extractUidFromFrontmatter } from "src/lib/core/uidRules";
 import type { ImportSourceRow } from "src/lib/database/types";
 import type { AppResult } from "src/lib/errors/types";
 import { isMarkdownFile, isTFile, isTFolder } from "src/lib/obsidian/typeguards";
@@ -34,6 +35,8 @@ export class IndexCoordinator implements SettingsObserver {
   public debouncedHandleMetadataChange!: Debouncer<[TFile, string, CachedMetadata], void>;
 
   private readonly recentlyImportedPaths = new Set<string>();
+  /** Synchronous in-memory mirror of all tracked KOReader note vault paths. */
+  public readonly trackedNotePaths = new Set<string>();
   private rebuildController: AbortController | null = null;
 
   constructor(
@@ -143,12 +146,25 @@ export class IndexCoordinator implements SettingsObserver {
   private async writeBatchToIndex(batch: import("src/types").BookMetadata[]): Promise<void> {
     for (const { key, title, authors, vaultPath } of batch) {
       await this.indexRepo.upsertBookWithInstance({ key, id: null, title, authors }, vaultPath);
+      if (vaultPath) {
+        this.trackedNotePaths.add(vaultPath);
+      }
     }
   }
 
   public async initialize(): Promise<void> {
     await this.indexDb.whenReady();
     this.registerVaultEvents();
+
+    // Populate the in-memory path mirror for all index states
+    try {
+      const allPaths = await this.indexRepo.getAllVaultPaths();
+      for (const p of allPaths) {
+        this.trackedNotePaths.add(p);
+      }
+    } catch (e) {
+      this.log.warn("Failed to populate tracked paths mirror on startup", e);
+    }
 
     if (this.indexDb.getState() === "in_memory") {
       void this.startBackgroundRebuild();
@@ -190,6 +206,11 @@ export class IndexCoordinator implements SettingsObserver {
     } else if (isTFile(file)) {
       const key = await this.findKeyByVaultPath(oldPath);
       await this.indexRepo.handleRenameFile(oldPath, file.path);
+      // Update tracked paths mirror
+      if (this.trackedNotePaths.has(oldPath)) {
+        this.trackedNotePaths.delete(oldPath);
+        this.trackedNotePaths.add(file.path);
+      }
       if (key) {
         this.pathCache.delete(key);
       }
@@ -210,11 +231,14 @@ export class IndexCoordinator implements SettingsObserver {
           Pathing.toVaultPath(pathToDelete),
         )
       ) {
-        // Try to get UID from metadata cache (fast, no file I/O)
+        // Try to get UID from metadata cache (fast, no file I/O).
+        // Route through extractUidFromFrontmatter so the UID is canonicalized
+        // (trimmed/lowercased) before it is compared against active UIDs and
+        // used as a snapshot key.
         const cache = this.app.metadataCache.getFileCache(file);
-        const uid = cache?.frontmatter?.["kohl-uid"];
+        const uid = extractUidFromFrontmatter(cache?.frontmatter as Record<string, unknown>);
 
-        if (uid && typeof uid === "string") {
+        if (uid) {
           // Record deletion for threshold tracking
           this.persistence.recordDeletion();
 
@@ -224,6 +248,7 @@ export class IndexCoordinator implements SettingsObserver {
         }
       }
 
+      this.trackedNotePaths.delete(pathToDelete);
       const key = await this.findKeyByVaultPath(pathToDelete);
       const sourcePath = await this.indexRepo.deleteNoteAndResetSource(pathToDelete);
       if (sourcePath) {
@@ -275,6 +300,7 @@ export class IndexCoordinator implements SettingsObserver {
         const { changed, oldKey } = await this.indexRepo.deleteInstanceForFile(file.path);
         if (changed && oldKey) {
           this.pathCache.delete(oldKey);
+          this.trackedNotePaths.delete(file.path);
         }
       } else {
         const { changed, oldKey, newKey } = await this.indexRepo.upsertFromMetadata(file.path, {
@@ -285,6 +311,7 @@ export class IndexCoordinator implements SettingsObserver {
         if (changed) {
           if (oldKey) this.pathCache.delete(oldKey);
           if (newKey) this.pathCache.delete(newKey);
+          this.trackedNotePaths.add(file.path);
         }
       }
     } catch (e) {
@@ -332,6 +359,7 @@ export class IndexCoordinator implements SettingsObserver {
     }
 
     if (params.vaultPath) {
+      this.trackedNotePaths.add(params.vaultPath);
       this.recentlyImportedPaths.add(params.vaultPath);
       // TTL of 3000ms to guard against redundant metadata updates triggered by the import itself,
       // providing resilience under slow or bursty environments.
@@ -361,6 +389,7 @@ export class IndexCoordinator implements SettingsObserver {
         }
 
         if (params.vaultPath) {
+          this.trackedNotePaths.add(params.vaultPath);
           this.recentlyImportedPaths.add(params.vaultPath);
           setTimeout(() => {
             this.recentlyImportedPaths.delete(params.vaultPath!);
@@ -443,6 +472,9 @@ export class IndexCoordinator implements SettingsObserver {
   ): Promise<void> {
     await this.indexRepo.upsertBookWithInstance({ key, id, title, authors }, vaultPath);
     this.pathCache.delete(key);
+    if (vaultPath) {
+      this.trackedNotePaths.add(vaultPath);
+    }
   }
 
   public async findKeyByVaultPath(vaultPath: string): Promise<string | null> {
@@ -457,6 +489,7 @@ export class IndexCoordinator implements SettingsObserver {
   }
 
   public async deleteBookInstanceByPath(vaultPath: string): Promise<void> {
+    this.trackedNotePaths.delete(vaultPath);
     const key = await this.findKeyByVaultPath(vaultPath);
     const changed = await this.indexRepo.deleteInstanceByPath(vaultPath);
     if (changed && key) this.pathCache.delete(key);
@@ -479,6 +512,7 @@ export class IndexCoordinator implements SettingsObserver {
     this.log.warn("Deleting persistent index database file.");
     await this.indexDb.dispose();
     this.pathCache.clear();
+    this.trackedNotePaths.clear();
     try {
       const dbPath = this.fsService.joinPluginDataPath("index.db");
       const exists = await this.fsService.vaultExists(dbPath);
@@ -490,6 +524,14 @@ export class IndexCoordinator implements SettingsObserver {
     } catch (e) {
       this.log.error("Failed to delete index file", e as Error);
     }
+  }
+
+  /**
+   * Check whether a vault path belongs to a tracked KOReader note.
+   * Synchronous — uses the in-memory path mirror.
+   */
+  public hasFile(path: string): boolean {
+    return this.trackedNotePaths.has(path);
   }
 
   public invalidateIndexCaches(): void {

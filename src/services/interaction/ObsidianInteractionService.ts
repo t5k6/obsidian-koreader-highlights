@@ -1,14 +1,13 @@
 import { type App, Notice, type TFile } from "obsidian";
-import type { StaleLocationSession } from "src/types";
+import type { StaleLocationChoice } from "src/types";
 import { InteractionModal } from "src/ui/InteractionModal";
 import { RestoreBackupModal } from "src/ui/RestoreBackupModal";
-import { confirmStaleLocation } from "src/ui/utils/promptUtils";
 import type { NotePersistenceService } from "../vault/NotePersistenceService";
 import type { InteractionService, StaleLocationDecision } from "./InteractionService";
 
 /**
  * Obsidian-based implementation of `InteractionService`.
- * Wraps `InteractionModal`, `RestoreBackupModal`, and `confirmStaleLocation`
+ * Wraps `InteractionModal`, `RestoreBackupModal`, and stale-location prompting
  * so that service code never needs to import UI components directly.
  */
 export class ObsidianInteractionService implements InteractionService {
@@ -27,11 +26,29 @@ export class ObsidianInteractionService implements InteractionService {
     params: {
       title: string;
       message: string;
-      session: StaleLocationSession;
+      initialApplyToAll?: boolean;
     },
     signal?: AbortSignal,
-  ): Promise<StaleLocationDecision> {
-    return confirmStaleLocation(this.app, params, signal);
+  ): Promise<{ choice: StaleLocationDecision; applyToAll: boolean }> {
+    const result = await InteractionModal.choice<StaleLocationChoice>(this.app, {
+      title: params.title,
+      message: params.message,
+      choices: [
+        {
+          value: "merge-stale",
+          label: "Merge into existing note",
+          cta: true,
+        },
+        { value: "create-new", label: "Create new note" },
+      ],
+      applyToAll: { initial: params.initialApplyToAll ?? false },
+    });
+    if (signal?.aborted) {
+      return { choice: "skip-stale", applyToAll: false };
+    }
+
+    const finalChoice: StaleLocationDecision = result.choice ?? "skip-stale";
+    return { choice: finalChoice, applyToAll: result.applyToAll };
   }
 
   async showRestoreBackup(persistence: NotePersistenceService, file: TFile): Promise<void> {

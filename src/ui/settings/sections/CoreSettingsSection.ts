@@ -1,11 +1,11 @@
-import { Setting } from "obsidian";
+import { Component, Setting } from "obsidian";
 import { DEFAULT_HIGHLIGHTS_FOLDER } from "src/constants";
-import { DeviceService } from "src/services/device/DeviceService";
 import { Pathing } from "src/lib/pathing";
+import { DeviceService } from "src/services/device/DeviceService";
 import { renderValidationError } from "src/ui/utils/modalComponents";
 import { SettingsSection } from "../SettingsSection";
-import { attachBrowseIconButton, pickPath } from "../utils";
 import { FolderSuggest } from "../suggesters/FolderSuggester";
+import { attachBrowseIconButton, pickPath } from "../utils";
 
 export class CoreSettingsSection extends SettingsSection {
   protected renderContent(container: HTMLElement): void {
@@ -22,8 +22,8 @@ export class CoreSettingsSection extends SettingsSection {
           .setValue(this.plugin.settings.koreaderScanPath)
           .onChange(async (v) => {
             this.plugin.settings.koreaderScanPath = v;
-            // Reset the stats DB override so it auto-detects from the new scan path
-            this.plugin.settings.statsDbPathOverride = "";
+            // DeviceService already falls back to the walk-up heuristic when
+            // the override path doesn't exist, so we don't clear it here.
             this.debouncedSave();
             // Debounced validation to avoid excessive async calls during typing
             debouncedValidatePath(v);
@@ -34,7 +34,8 @@ export class CoreSettingsSection extends SettingsSection {
     const validationEl = scanPathSetting.descEl.createDiv({
       cls: "setting-item-description koreader-setting-validation",
     });
-    let validationTimeout: NodeJS.Timeout;
+    let validationTimeout: ReturnType<typeof setTimeout> | undefined;
+    let validationGeneration = 0;
 
     const setValidationMessage = (
       message: string,
@@ -52,6 +53,8 @@ export class CoreSettingsSection extends SettingsSection {
     };
 
     const validatePath = async (path: string) => {
+      const generation = ++validationGeneration;
+
       if (!path) {
         setValidationMessage("", "none");
         return;
@@ -67,6 +70,7 @@ export class CoreSettingsSection extends SettingsSection {
 
       try {
         const result = await deviceService.validateScanPath(path);
+        if (generation !== validationGeneration) return; // Stale result
         if (result.valid) {
           const statsMsg = result.statsDbPath ? "Stats DB found. " : "";
           const sdrMsg = result.hasSdrFolders ? ".sdr folders found." : "";
@@ -75,6 +79,7 @@ export class CoreSettingsSection extends SettingsSection {
           setValidationMessage("Path not found or does not contain KOReader data.", "error");
         }
       } catch (error) {
+        if (generation !== validationGeneration) return; // Stale result
         setValidationMessage("Error validating path.", "error");
         console.error("Path validation error:", error);
       }
@@ -86,6 +91,16 @@ export class CoreSettingsSection extends SettingsSection {
       validationTimeout = setTimeout(() => validatePath(path), 500);
     };
 
+    // Register cleanup on the render scope: clear timer + bump generation on rerender/unload
+    this.own(
+      new (class extends Component {
+        onunload(): void {
+          clearTimeout(validationTimeout);
+          validationGeneration++;
+        }
+      })(),
+    );
+
     // Add browse button (using existing utility)
     attachBrowseIconButton({
       setting: scanPathSetting,
@@ -95,8 +110,8 @@ export class CoreSettingsSection extends SettingsSection {
       onPick: async () => pickPath("Select KOReader root folder", { kind: "directory" }),
       onSave: async (v) => {
         this.plugin.settings.koreaderScanPath = v;
-        // Reset the stats DB override so it auto-detects from the new scan path
-        this.plugin.settings.statsDbPathOverride = "";
+        // DeviceService already falls back to the walk-up heuristic when
+        // the override path doesn't exist, so we don't clear it here.
         this.debouncedSave();
         // Immediate validation for browse actions
         validatePath(v);
@@ -148,7 +163,7 @@ export class CoreSettingsSection extends SettingsSection {
           .setPlaceholder(`Default: ${DEFAULT_HIGHLIGHTS_FOLDER}`)
           .setValue(this.plugin.settings.highlightsFolder);
 
-        new FolderSuggest(this.app, search.inputEl, { maxVisibleItems: 20 });
+        this.own(new FolderSuggest(this.app, search.inputEl, { maxVisibleItems: 20 }));
 
         search.inputEl.addEventListener("blur", async () => {
           // Normalize on blur

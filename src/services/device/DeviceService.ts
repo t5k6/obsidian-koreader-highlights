@@ -5,6 +5,7 @@ import type { IterableCache } from "src/lib/cache/types";
 import { asyncLazy, runPool } from "src/lib/concurrency";
 import { ConcurrentDatabase } from "src/lib/concurrency/ConcurrentDatabase";
 import { isErr } from "src/lib/core/result";
+import { BASE_DEFAULTS } from "src/lib/core/settingsSchema";
 import * as statisticsCore from "src/lib/database/statisticsCore";
 import { Pathing } from "src/lib/pathing";
 import type KoreaderImporterPlugin from "src/main";
@@ -20,6 +21,90 @@ import type { SqlJsManager } from "../SqlJsManager";
 
 // --- Constants ---
 const METADATA_REGEX = /^metadata\.(.+)\.lua$/i;
+const PROBE_MAX_DIRS = 200;
+const PROBE_MAX_DURATION_MS = 2000;
+
+// --- Scan Reporting Types ---
+
+/**
+ * Reasons a directory was not entered during scanning.
+ */
+export type SkipReasonKind =
+  | { kind: "builtin"; rule: string }
+  | { kind: "user-exclude"; rule: string }
+  | { kind: "depth" }
+  | { kind: "budget" };
+
+export interface SkipRecord {
+  /** Absolute path of the skipped directory. */
+  path: string;
+  /** Why it was skipped. */
+  reason: SkipReasonKind;
+}
+
+export interface ScanReport {
+  /** Number of .sdr directories discovered by the filtered scan. */
+  sdrFound: number;
+  /** Number of metadata.lua files verified in found .sdr dirs. */
+  metadataFound: number;
+  /** Directories entered and traversed. */
+  directoriesVisited: number;
+  /** Directories excluded by filter rules. */
+  skipped: SkipRecord[];
+  /** Timing breakdown. */
+  durationMs: {
+    traversal: number;
+    probe: number;
+  };
+}
+
+export interface RecoveryResult {
+  /** Number of .sdr directories found during the recovery probe. */
+  sdrFound: number;
+  /** Number of directory entries enumerated during probe. */
+  probedDirectories: number;
+  /** First skipped directory that had .sdr content (for messaging). */
+  exampleSkippedPath: string | null;
+  /** Full .sdr directory paths discovered by the probe. */
+  sdrPaths: Set<string>;
+}
+
+/**
+ * The set of lowercased exclusion names shipped as built-in defaults.
+ * Used to distinguish built-in exclusions from user-added ones in skip reporting.
+ */
+const BUILT_IN_EXCLUDED: ReadonlySet<string> = new Set(
+  BASE_DEFAULTS.excludedFolders.map((e) => e.trim().toLowerCase()).filter(Boolean),
+);
+
+/**
+ * Build a set of lowercased folder names to exclude from scanning.
+ */
+function buildExcludedFolderSet(settings: KoreaderHighlightImporterSettings): Set<string> {
+  return new Set(settings.excludedFolders.map((e) => e.trim().toLowerCase()).filter(Boolean));
+}
+
+/**
+ * Determine whether a directory should be entered during scanning.
+ * Only respects user-configured exclusions. Does NOT hard-exclude
+ * hidden directories (leading dot), as KOReader itself lives under
+ * hidden paths like .adds/koreader/ on Kobo devices.
+ *
+ * Returns an object with `enter: true` to proceed, or `enter: false`
+ * with a reason when the directory is excluded.
+ */
+function shouldEnterScanDirectory(
+  name: string,
+  excludedFolders: Set<string>,
+): { enter: true } | { enter: false; reason: SkipReasonKind } {
+  const lower = name.toLowerCase().trim();
+  if (!lower) return { enter: false, reason: { kind: "depth" } };
+  if (excludedFolders.has(lower)) {
+    const kind = BUILT_IN_EXCLUDED.has(lower) ? "builtin" : "user-exclude";
+    return { enter: false, reason: { kind, rule: lower } };
+  }
+  return { enter: true };
+}
 
 export class DeviceService implements SettingsObserver, Disposable {
   private readonly log;
@@ -106,24 +191,33 @@ export class DeviceService implements SettingsObserver, Disposable {
   /**
    * Validate that a scan path likely contains KOReader data.
    * Returns lightweight signals for UI without committing to full env discovery.
+   * Now includes whether .sdr folders exist and if filters may be hiding results.
    */
   public async validateScanPath(scanPath: string): Promise<{
     valid: boolean;
     statsDbPath: string | null;
     hasSdrFolders: boolean;
+    /** True when no .sdr folders were found but directories were skipped by filters. */
+    filteredResultsHidden: boolean;
   }> {
     const st = await this.fs.getNodeStats(scanPath);
     if (!st.ok || !st.value.isDirectory()) {
-      return { valid: false, statsDbPath: null, hasSdrFolders: false };
+      return {
+        valid: false,
+        statsDbPath: null,
+        hasSdrFolders: false,
+        filteredResultsHidden: false,
+      };
     }
 
     const statsDbPath = await this.findStatsDatabase(scanPath);
-    const hasSdrFolders = await this.hasSdrFoldersQuickCheck(scanPath);
+    const { hasSdrFolders, filteredResultsHidden } = await this.hasSdrFoldersQuickCheck(scanPath);
 
     return {
-      valid: Boolean(statsDbPath) || hasSdrFolders,
+      valid: Boolean(statsDbPath) || hasSdrFolders || filteredResultsHidden,
       statsDbPath,
       hasSdrFolders,
+      filteredResultsHidden,
     };
   }
 
@@ -178,27 +272,44 @@ export class DeviceService implements SettingsObserver, Disposable {
 
   /**
    * Quick bounded check for existence of any .sdr folders beneath the path.
+   * Uses the same exclusion policy as the full scan.
+   * Returns whether .sdr folders were found and whether filters may be hiding results.
    */
   private async hasSdrFoldersQuickCheck(
     scanPath: string,
     maxCheck: number = 100,
-  ): Promise<boolean> {
+  ): Promise<{ hasSdrFolders: boolean; filteredResultsHidden: boolean }> {
+    const excluded = buildExcludedFolderSet(this.settings);
     let checked = 0;
+    let hasSdrFolders = false;
+    let filteredResultsHidden = false;
+
     const checkDir = async (dir: string, depth: number = 0): Promise<boolean> => {
       if (depth > 2 || checked > maxCheck) return false;
       for await (const result of this.fs.iterateNodeDirectory(dir)) {
         if (isErr(result)) continue;
         const { dirent } = result.value;
         if (++checked > maxCheck) return false;
-        if (dirent.isDirectory() && dirent.name.endsWith(".sdr")) return true;
-        if (dirent.isDirectory() && !dirent.name.startsWith(".")) {
-          const found = await checkDir(Pathing.joinSystemPath(dir, dirent.name), depth + 1);
-          if (found) return true;
+        if (dirent.isDirectory() && dirent.name.endsWith(".sdr")) {
+          hasSdrFolders = true;
+          return true;
+        }
+        if (dirent.isDirectory()) {
+          const decision = shouldEnterScanDirectory(dirent.name, excluded);
+          if (decision.enter) {
+            const found = await checkDir(Pathing.joinSystemPath(dir, dirent.name), depth + 1);
+            if (found) return true;
+          } else {
+            // A directory was skipped by a filter — results may be hidden
+            filteredResultsHidden = true;
+          }
         }
       }
       return false;
     };
-    return checkDir(scanPath);
+
+    await checkDir(scanPath);
+    return { hasSdrFolders, filteredResultsHidden };
   }
 
   private async _validateScanPath(): Promise<string | null> {
@@ -251,20 +362,30 @@ export class DeviceService implements SettingsObserver, Disposable {
     this.log.info("DeviceService caches cleared.");
   }
 
+  /**
+   * Core scan implementation. Returns metadata file paths.
+   * Internally builds a ScanReport and runs a bounded recovery probe
+   * when no results are found but directories were skipped by filters.
+   */
   private async scan(scanPath: string, opts?: { signal?: AbortSignal }): Promise<string[]> {
-    const excluded = new Set(this.settings.excludedFolders.map((e) => e.trim().toLowerCase()));
+    const excluded = buildExcludedFolderSet(this.settings);
     const sdrDirs = new Set<string>();
+    const skipped: SkipRecord[] = [];
+    let directoriesVisited = 0;
 
     const t0 = performance.now();
     // Phase 1: Stream traversal under scanPath only
     for await (const result of this.fs.iterateNodeDirectory(scanPath, {
       recursive: true,
       signal: opts?.signal,
-      shouldEnterDir: (_full, name) => {
-        const lower = name.toLowerCase();
-        if (excluded.has(lower)) return false;
-        if (lower === "$recycle.bin" || lower.startsWith(".")) return false;
-        return true;
+      shouldEnterDir: (full, name) => {
+        const decision = shouldEnterScanDirectory(name, excluded);
+        if (decision.enter) {
+          directoriesVisited++;
+          return true;
+        }
+        skipped.push({ path: full, reason: decision.reason });
+        return false;
       },
     })) {
       if (isErr(result)) continue;
@@ -287,15 +408,135 @@ export class DeviceService implements SettingsObserver, Disposable {
     );
 
     for await (const res of stream) {
-      if (res.ok && res.value) results.push(res.value);
-      else if (!res.ok) this.log.warn("Error checking SDR dir", res.error);
+      if (res.ok && res.value) {
+        results.push(res.value);
+      } else if (!res.ok) {
+        this.log.warn("Error checking SDR dir", res.error);
+      }
     }
     const t2 = performance.now();
-    this.log.info(
-      `Scan finished. Found ${results.length} metadata files. ` +
-        `Traversal: ${(t1 - t0).toFixed(0)}ms, probe: ${(t2 - t1).toFixed(0)}ms.`,
-    );
+
+    // Build scan report and log summary
+    const report: ScanReport = {
+      sdrFound: sdrDirs.size,
+      metadataFound: results.length,
+      directoriesVisited,
+      skipped,
+      durationMs: { traversal: t1 - t0, probe: t2 - t1 },
+    };
+
+    // Phase 3: Recovery probe — when 0 results with filter skips, probe skipped dirs
+    let recovery: RecoveryResult | null = null;
+    if (results.length === 0 && skipped.length > 0) {
+      recovery = await this.probeForSdrDirectories(skipped, opts);
+      if (recovery.sdrFound > 0) {
+        const metadataResults = await this.verifySdrMetadata(recovery.sdrPaths, scanPath, opts);
+        results.push(...metadataResults);
+      }
+    }
+
+    // Log the report
+    this.logScanReport(report, recovery);
+
     return results;
+  }
+
+  /**
+   * Probe skipped directories with an unfiltered, bounded scan to discover
+   * .sdr directories that are hidden behind exclusion filters.
+   * Single traversal that returns both counts and discovered paths.
+   */
+  private async probeForSdrDirectories(
+    skipped: SkipRecord[],
+    opts?: { signal?: AbortSignal },
+  ): Promise<RecoveryResult> {
+    const sdrPaths = new Set<string>();
+    const startTime = performance.now();
+    let probed = 0;
+    let examplePath: string | null = null;
+
+    for (const skip of skipped) {
+      if (probed >= PROBE_MAX_DIRS) break;
+      if (performance.now() - startTime > PROBE_MAX_DURATION_MS) break;
+      if (opts?.signal?.aborted) break;
+
+      for await (const result of this.fs.iterateNodeDirectory(skip.path)) {
+        if (++probed > PROBE_MAX_DIRS) break;
+        if (performance.now() - startTime > PROBE_MAX_DURATION_MS) break;
+        if (isErr(result)) continue;
+        const { dirent, path } = result.value;
+        if (dirent.isDirectory() && dirent.name.endsWith(".sdr")) {
+          sdrPaths.add(path);
+          if (!examplePath) examplePath = skip.path;
+        }
+      }
+    }
+
+    return {
+      sdrFound: sdrPaths.size,
+      probedDirectories: probed,
+      exampleSkippedPath: examplePath,
+      sdrPaths,
+    };
+  }
+
+  /**
+   * Verify which .sdr directories contain valid metadata files.
+   */
+  private async verifySdrMetadata(
+    sdrDirs: Set<string>,
+    scanPath: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<string[]> {
+    const results: string[] = [];
+    const stream = runPool(
+      sdrDirs,
+      async (sdrPath) => {
+        const metadataFileName = await this.getMetadataFileName(sdrPath, scanPath);
+        return metadataFileName ? Pathing.joinSystemPath(sdrPath, metadataFileName) : null;
+      },
+      { concurrency: 16, signal: opts?.signal },
+    );
+
+    for await (const res of stream) {
+      if (res.ok && res.value) results.push(res.value);
+    }
+
+    return results;
+  }
+
+  /**
+   * Log a human-readable summary of the scan report and any recovery findings.
+   */
+  private logScanReport(report: ScanReport, recovery: RecoveryResult | null): void {
+    const { sdrFound, metadataFound, directoriesVisited, skipped, durationMs } = report;
+
+    // Group skips by kind for a concise summary
+    const skipCounts = new Map<string, number>();
+    for (const s of skipped) {
+      const label = s.reason.kind;
+      skipCounts.set(label, (skipCounts.get(label) ?? 0) + 1);
+    }
+    const skipSummary = [...skipCounts.entries()]
+      .map(([kind, count]) => `${count} ${kind}`)
+      .join(", ");
+
+    const msg =
+      `Scan: ${metadataFound} metadata files from ${sdrFound} .sdr dirs, ` +
+      `${directoriesVisited} dirs visited, ` +
+      `${skipped.length} dirs skipped (${skipSummary || "none"}), ` +
+      `traversal ${durationMs.traversal.toFixed(0)}ms, ` +
+      `probe ${durationMs.probe.toFixed(0)}ms`;
+
+    if (recovery && recovery.sdrFound > 0) {
+      this.log.warn(
+        `${msg}. RECOVERY: Found ${recovery.sdrFound} .sdr folders inside skipped directories ` +
+          `(e.g., ${recovery.exampleSkippedPath ?? "unknown"}). ` +
+          `Results may be hidden by scan filters. Check your 'Excluded folders' settings.`,
+      );
+    } else {
+      this.log.info(msg);
+    }
   }
 
   private async getMetadataFileName(dir: string, mountPoint: string): Promise<string | null> {

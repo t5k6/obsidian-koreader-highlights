@@ -2,7 +2,8 @@ import { Notice, Setting, setIcon } from "obsidian";
 import { DEFAULT_LOGS_FOLDER } from "src/constants";
 import { LogLevel } from "src/services/LoggingService";
 import type { KoreaderHighlightImporterSettings } from "src/types";
-import { runAsyncAction } from "src/ui/utils/actionUtils";
+import { InteractionModal } from "src/ui/InteractionModal";
+import { runAsyncOnButton } from "src/ui/utils/actionUtils";
 import { SettingsSection } from "../SettingsSection";
 
 export class AdvancedSettingsSection extends SettingsSection {
@@ -29,8 +30,9 @@ export class AdvancedSettingsSection extends SettingsSection {
       .addToggle((t) =>
         t.setValue(settings.logToFile).onChange(async (v) => {
           settings.logToFile = v;
-          // Reload to enable/disable folder input
-          await this.saveAndReload();
+          // Re-render this section to show/hide folder input
+          await this.plugin.saveSettings();
+          this.rerenderContent();
         }),
       );
 
@@ -58,7 +60,7 @@ export class AdvancedSettingsSection extends SettingsSection {
           .setButtonText("Reset Status")
           .setWarning()
           .onClick(async () => {
-            await runAsyncAction(btn, () => this.plugin.triggerClearCaches(), {
+            await runAsyncOnButton(btn, () => this.plugin.triggerClearCaches(), {
               inProgress: "Resetting…",
               original: "Reset Status",
             });
@@ -74,7 +76,7 @@ export class AdvancedSettingsSection extends SettingsSection {
           .setButtonText("Force Re-import")
           .setWarning()
           .onClick(async () =>
-            runAsyncAction(btn, () => this.plugin.triggerForceImport(), {
+            runAsyncOnButton(btn, () => this.plugin.triggerForceImport(), {
               inProgress: "Importing...",
               original: "Force Re-import",
             }),
@@ -83,12 +85,26 @@ export class AdvancedSettingsSection extends SettingsSection {
 
     new Setting(containerEl)
       .setName("Factory Reset Plugin")
-      .setDesc("Deletes the plugin's data and reloads it.")
+      .setDesc("Deletes the plugin's data and reloads it. This action cannot be undone.")
       .addButton((btn) =>
         btn
           .setButtonText("Reset and Reload")
           .setWarning()
-          .onClick(async () => this.plugin.triggerFullReset()),
+          .onClick(async () => {
+            const confirmed = await InteractionModal.confirm(this.app, {
+              title: "Factory Reset Plugin",
+              message:
+                "This will permanently delete all plugin data, including import history and cached indexes. This action cannot be undone. Are you sure you want to continue?",
+              ctaText: "Delete and reload",
+              cancelText: "Cancel",
+            });
+            if (confirmed) {
+              await runAsyncOnButton(btn, () => this.plugin.triggerFullReset(), {
+                inProgress: "Resetting...",
+                original: "Reset and Reload",
+              });
+            }
+          }),
       );
 
     new Setting(containerEl)
@@ -96,7 +112,7 @@ export class AdvancedSettingsSection extends SettingsSection {
       .setDesc("Re-check for things like vault write permissions.")
       .addButton((btn) =>
         btn.setButtonText("Re-check").onClick(async () =>
-          runAsyncAction(btn, () => this.plugin.triggerRecheckCapabilities(), {
+          runAsyncOnButton(btn, () => this.plugin.triggerRecheckCapabilities(), {
             inProgress: "Checking…",
             original: "Re-check",
           }),
@@ -114,7 +130,9 @@ export class AdvancedSettingsSection extends SettingsSection {
         dd.addOption("none", "None");
         dd.setValue(settings.commentStyle).onChange(async (v) => {
           settings.commentStyle = v as KoreaderHighlightImporterSettings["commentStyle"];
-          await this.saveAndReload();
+          // Re-render this section to show/hide the warning callout
+          await this.plugin.saveSettings();
+          this.rerenderContent();
         });
       });
 
@@ -139,7 +157,7 @@ export class AdvancedSettingsSection extends SettingsSection {
           .setButtonText("Convert All Files")
           .setWarning()
           .onClick(async () =>
-            runAsyncAction(btn, () => this.plugin.triggerConvertCommentStyle(), {
+            runAsyncOnButton(btn, () => this.plugin.triggerConvertCommentStyle(), {
               inProgress: "Converting...",
               original: "Convert All Files",
             }),
@@ -156,7 +174,7 @@ export class AdvancedSettingsSection extends SettingsSection {
           .setButtonText("Clean up completed books")
           .setWarning()
           .onClick(async () =>
-            runAsyncAction(btn, () => this.plugin.triggerCleanupCompletedBooks(), {
+            runAsyncOnButton(btn, () => this.plugin.triggerCleanupCompletedBooks(), {
               inProgress: "Scanning and cleaning...",
               original: "Clean up completed books",
             }),
@@ -175,7 +193,7 @@ export class AdvancedSettingsSection extends SettingsSection {
         text.inputEl.step = "1";
         text.setValue(String(settings.maxBackupsPerNote)).onChange(async (v) => {
           const val = parseInt(v, 10);
-          if (!isNaN(val) && val >= 0 && val <= 20) {
+          if (!Number.isNaN(val) && val >= 0 && val <= 20) {
             settings.maxBackupsPerNote = val;
             this.debouncedSave();
           }

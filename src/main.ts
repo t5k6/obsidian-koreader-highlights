@@ -2,10 +2,10 @@ import { Notice, Plugin } from "obsidian";
 import { isErr } from "src/lib/core/result";
 import { CommandManager } from "src/services/command/CommandManager";
 import { FileSystemService } from "src/services/FileSystemService";
+import { IndexRebuildStatusService } from "src/services/interaction/IndexRebuildStatusService";
+import { notifyOnError } from "src/services/interaction/notificationUtils";
 import { LoggingService } from "src/services/LoggingService";
 import { TemplateManager } from "src/services/parsing/TemplateManager";
-import { IndexRebuildStatusService } from "src/services/ui/IndexRebuildStatusService";
-import { notifyOnError } from "src/services/ui/notificationUtils";
 import { IndexCoordinator } from "src/services/vault/index/IndexCoordinator";
 import { InteractionModal } from "src/ui/InteractionModal";
 import { SettingsTab } from "src/ui/SettingsTab";
@@ -52,7 +52,7 @@ export default class KoreaderImporterPlugin extends Plugin {
       this.registerFileMenuHandler();
       this.addSettingTab(new SettingsTab(this.app, this));
       this.loggingService.info("KoreaderImporterPlugin", "UI components loaded.");
-      console.log("KOReaderImporterPlugin: Loaded successfully.");
+      this.loggingService.info("KoreaderImporterPlugin", "Plugin loaded successfully.");
     } else {
       this.loggingService.error(
         "KoreaderImporterPlugin",
@@ -89,7 +89,7 @@ export default class KoreaderImporterPlugin extends Plugin {
       this.servicesInitialized = false;
       const errorMessage =
         "KOReader Importer failed to initialize. Check the developer console for more details. The plugin will be disabled.";
-      console.error("KOReader Importer: CRITICAL BOOTSTRAP ERROR", error);
+      this.loggingService.error("KoreaderImporterPlugin", "CRITICAL BOOTSTRAP ERROR", error);
       new Notice(errorMessage, 0); // Display notice indefinitely until dismissed
     }
   }
@@ -197,7 +197,7 @@ export default class KoreaderImporterPlugin extends Plugin {
   }
 
   async onunload() {
-    console.log("KOReaderImporterPlugin: Unloading...");
+    this.loggingService?.info("KoreaderImporterPlugin", "Plugin unloading...");
 
     if (this.diContainer) {
       await this.diContainer.dispose();
@@ -221,7 +221,7 @@ export default class KoreaderImporterPlugin extends Plugin {
   private registerFileMenuHandler(): void {
     const commandManager = this.diContainer.resolve<CommandManager>(CommandManager);
     this.registerEvent(
-      this.app.workspace.on("file-menu", (menu, file, source, leaf) => {
+      this.app.workspace.on("file-menu", (menu, file, _source, _leaf) => {
         // Only show for files/folders in highlights folder
         if (Pathing.isAncestor(this.settings.highlightsFolder, file.path)) {
           if (isTFile(file)) {
@@ -277,7 +277,7 @@ export default class KoreaderImporterPlugin extends Plugin {
     );
 
     this.registerEvent(
-      this.app.workspace.on("editor-menu", (menu, editor, view) => {
+      this.app.workspace.on("editor-menu", (menu, _editor, view) => {
         const file = view.file;
         if (!file || !Pathing.isAncestor(this.settings.highlightsFolder, file.path)) {
           return;

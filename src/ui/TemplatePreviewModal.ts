@@ -1,5 +1,6 @@
 import {
   type App,
+  Component,
   debounce,
   MarkdownRenderer,
   Notice,
@@ -9,8 +10,9 @@ import {
 import { isTFile } from "src/lib/obsidian/typeguards";
 import { compile, renderGroup } from "src/lib/templateCore";
 import type { TemplateManager } from "src/services/parsing/TemplateManager";
+import { createButtonRow } from "src/ui/utils/modalComponents";
 import type { Annotation, TemplateDefinition } from "../types";
-import { BaseModal } from "./BaseModal";
+import { PromiseModal } from "./PromiseModal";
 
 // --- Static Example Data (Unchanged) ---
 const EXAMPLE_ANNOTATION_GROUP: Annotation[] = [
@@ -29,15 +31,22 @@ const EXAMPLE_RENDER_CONTEXT = {
   separators: [],
 };
 
-export class TemplatePreviewModal extends BaseModal<boolean> {
+export class TemplatePreviewModal extends PromiseModal<boolean> {
   private editableContent: string;
   private readonly originalContent: string;
   private readonly isCustomTemplate: boolean;
   private readonly templatePath: string | null;
+  private readonly noteQuotingMode: "auto" | "manual" | "never";
 
   private editorComponent!: TextAreaComponent;
   private previewEl!: HTMLElement;
-  private debouncedRefresh: () => void;
+  private debouncedRefresh: (() => void) & { cancel: () => void };
+  private renderGeneration = 0;
+  /**
+   * Standalone Component for scoping MarkdownRenderer renders to this modal's lifecycle.
+   * Modal does not extend Component in all Obsidian type definitions, so we own one explicitly.
+   */
+  private renderComponent = new Component();
 
   // Cache compiled template to avoid recompilation on every preview refresh
   private lastCompiledContent: string = "";
@@ -45,24 +54,34 @@ export class TemplatePreviewModal extends BaseModal<boolean> {
 
   constructor(
     app: App,
-    private templateManager: TemplateManager,
+    templateManager: TemplateManager,
     private template: Omit<TemplateDefinition, "id"> & { path?: string },
   ) {
-    super(app, {
-      className: "koreader-template-editor-modal",
-      enableEscape: true,
-    });
+    super(app);
 
     this.isCustomTemplate = !!template.path;
     this.templatePath = template.path ?? null;
     this.originalContent = template.content;
     this.editableContent = template.content;
+    this.noteQuotingMode = templateManager.plugin.settings.template.noteQuotingMode;
 
-    this.debouncedRefresh = debounce(() => this.refreshPreview(), 300, true);
+    this.debouncedRefresh = debounce(() => this.refreshPreview(), 300, true) as (() => void) & {
+      cancel: () => void;
+    };
   }
 
-  protected renderContent(contentEl: HTMLElement): void {
-    this.titleEl.setText(
+  onClose(): void {
+    this.debouncedRefresh.cancel();
+    this.renderGeneration++;
+    this.renderComponent.unload();
+    super.onClose();
+  }
+
+  onOpen(): void {
+    const { contentEl, titleEl } = this;
+    contentEl.empty();
+    contentEl.addClass("koreader-template-editor-modal");
+    titleEl.setText(
       this.isCustomTemplate ? `Edit: ${this.template.name}` : `Preview: ${this.template.name}`,
     );
     contentEl.createEl("p", { text: this.template.description });
@@ -103,7 +122,7 @@ export class TemplatePreviewModal extends BaseModal<boolean> {
     });
 
     // Action Buttons
-    this.createButtonRow(contentEl, [
+    createButtonRow(contentEl, [
       {
         text: "Save & Close",
         cta: true,
@@ -120,6 +139,24 @@ export class TemplatePreviewModal extends BaseModal<boolean> {
         onClick: () => this.cancel(),
       },
     ]);
+
+    // Register Escape key
+    this.scope.register([], "Escape", () => this.cancel());
+
+    // Set initial focus
+    requestAnimationFrame(() => {
+      const focusable = this.contentEl.querySelector<HTMLElement>(
+        'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex="0"]',
+      );
+      if (focusable) {
+        focusable.focus();
+      } else {
+        this.contentEl.focus();
+      }
+    });
+
+    // Load the render component
+    this.renderComponent.load();
 
     // Initial render
     this.refreshPreview();
@@ -156,17 +193,18 @@ export class TemplatePreviewModal extends BaseModal<boolean> {
   }
 
   private async refreshPreview(): Promise<void> {
-    // If renderContent hasn't run correctly, avoid throwing from preview updates.
+    // If onOpen hasn't run correctly, avoid throwing from preview updates.
     if (!this.previewEl) return;
 
+    const generation = ++this.renderGeneration;
+
     this.previewEl.setText("Rendering…");
-    await new Promise((resolve) => setTimeout(resolve, 10));
 
     // Only recompile if template content has changed
     if (this.editableContent !== this.lastCompiledContent) {
       try {
         this.compiledTemplateFn = compile(this.editableContent, {
-          noteQuotingMode: this.templateManager.plugin.settings.template.noteQuotingMode,
+          noteQuotingMode: this.noteQuotingMode,
         });
         this.lastCompiledContent = this.editableContent;
       } catch (e) {
@@ -191,6 +229,9 @@ export class TemplatePreviewModal extends BaseModal<boolean> {
         EXAMPLE_RENDER_CONTEXT,
       );
 
+      // Stale render guard: if a newer generation already started, discard this result
+      if (generation !== this.renderGeneration) return;
+
       this.previewEl.empty();
       this.previewEl.removeClass("template-error");
       await MarkdownRenderer.render(
@@ -198,9 +239,10 @@ export class TemplatePreviewModal extends BaseModal<boolean> {
         renderedOutput,
         this.previewEl,
         this.template.name,
-        this.templateManager.plugin,
+        this.renderComponent,
       );
     } catch (e) {
+      if (generation !== this.renderGeneration) return;
       this.previewEl.setText(`Render Error:\n\n${(e as Error).message}`);
       this.previewEl.addClass("template-error");
     }

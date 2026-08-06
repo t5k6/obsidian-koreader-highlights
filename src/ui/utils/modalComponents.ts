@@ -1,4 +1,4 @@
-import { Setting, setIcon } from "obsidian";
+import { ButtonComponent, Setting, setIcon } from "obsidian";
 
 /**
  * ModalContentBuilder: helper for building rich modal content with consistent semantics/styles.
@@ -67,20 +67,49 @@ export class ModalContentBuilder {
   }
 }
 
-type SessionWithApplyAll = { applyToAll: boolean };
-
 export function createApplyToAllToggle(
   container: HTMLElement,
-  session: SessionWithApplyAll,
+  initialValue: boolean,
+  onChange: (value: boolean) => void,
 ): Setting {
   return new Setting(container)
     .setName("Apply to all remaining files in this import")
     .setDesc("Use the same action for all subsequent items during this run.")
     .addToggle((toggle) =>
-      toggle.setValue(session.applyToAll).onChange((value) => {
-        session.applyToAll = value;
+      toggle.setValue(initialValue).onChange((value) => {
+        onChange(value);
       }),
     );
+}
+
+/**
+ * Creates a standardized button row inside a modal.
+ */
+export function createButtonRow(
+  parentEl: HTMLElement,
+  buttons: Array<{
+    text: string;
+    onClick: () => void;
+    icon?: string;
+    cta?: boolean;
+    warning?: boolean;
+    disabled?: boolean;
+    tooltip?: string;
+  }>,
+): void {
+  const container = parentEl.createDiv({ cls: "modal-button-container" });
+  buttons.forEach((spec) => {
+    const btn = new ButtonComponent(container).setButtonText(spec.text).onClick(spec.onClick);
+
+    if (spec.icon) {
+      btn.setIcon(spec.icon);
+      btn.buttonEl.addClass("mod-both");
+    }
+    if (spec.cta) btn.setCta();
+    if (spec.warning) btn.setWarning();
+    if (spec.disabled) btn.setDisabled(true);
+    if (spec.tooltip) btn.setTooltip(spec.tooltip);
+  });
 }
 
 export function renderValidationError(

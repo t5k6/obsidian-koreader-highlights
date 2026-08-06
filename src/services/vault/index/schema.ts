@@ -126,14 +126,9 @@ export function migrateDb(db: Database, log?: LoggerLike): void {
   // --- Remediation for databases incorrectly stamped >=2 but missing import_source ---
   if (start >= 2 && !tableExists(db, "import_source")) {
     try {
-      if (log)
-        log.warn(
-          "KOReader Importer: Detected corrupt index (missing import_source table). Attempting repair.",
-        );
-      else
-        console.warn(
-          "KOReader Importer: Detected corrupt index (missing import_source table). Attempting repair.",
-        );
+      log?.warn(
+        "KOReader Importer: Detected corrupt index (missing import_source table). Attempting repair.",
+      );
       db.run("BEGIN IMMEDIATE;");
       db.run(`
 		      CREATE TABLE IF NOT EXISTS import_source(
@@ -150,20 +145,13 @@ export function migrateDb(db: Database, log?: LoggerLike): void {
       db.run("CREATE INDEX IF NOT EXISTS idx_import_source_book_key ON import_source(book_key);");
       db.run("CREATE INDEX IF NOT EXISTS idx_import_source_md5 ON import_source(md5);");
       db.run("COMMIT;");
-      if (log) log.info("KOReader Importer: Index repair successful.");
-      else console.log("KOReader Importer: Index repair successful.");
+      log?.info("KOReader Importer: Index repair successful.");
     } catch (e) {
       db.run("ROLLBACK;");
-      if (log)
-        log.error(
-          "KOReader Importer: CRITICAL - Failed to repair the index database.",
-          formatError(e),
-        );
-      else
-        console.error(
-          "KOReader Importer: CRITICAL - Failed to repair the index database.",
-          formatError(e),
-        );
+      log?.error(
+        "KOReader Importer: CRITICAL - Failed to repair the index database.",
+        formatError(e),
+      );
       throw e;
     }
   }

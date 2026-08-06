@@ -1,35 +1,33 @@
 import type { App } from "obsidian";
-import { createApplyToAllToggle, ModalContentBuilder } from "src/ui/utils/modalComponents";
+import {
+  createApplyToAllToggle,
+  createButtonRow,
+  ModalContentBuilder,
+} from "src/ui/utils/modalComponents";
 import type {
   DuplicateChoice,
   DuplicateHandlingSession,
   DuplicateMatch,
   IDuplicateHandlingModal,
 } from "../types";
-import { BaseModal } from "./BaseModal";
+import { PromiseModal } from "./PromiseModal";
 
 export class DuplicateHandlingModal
-  extends BaseModal<{ choice: DuplicateChoice | null; applyToAll: boolean }>
+  extends PromiseModal<{ choice: DuplicateChoice | null; applyToAll: boolean }>
   implements IDuplicateHandlingModal
 {
-  private choice: DuplicateChoice | null = "skip";
+  private applyToAll: boolean;
 
   constructor(
     app: App,
     private match: DuplicateMatch,
     private message: string,
-    private session: DuplicateHandlingSession,
+    session: DuplicateHandlingSession,
     private title = "Duplicate Highlights Found",
   ) {
-    super(app, {
-      title: "",
-      ariaLabel: title,
-      className: "duplicate-modal",
-      enableEscape: true,
-      enableEnter: true,
-      focusOnOpen: true,
-    });
-    // The session is the source of truth for the toggle's initial state.
+    super(app);
+    // Copy initial value from session (session itself is immutable)
+    this.applyToAll = session.applyToAll;
   }
 
   async openAndGetChoice(): Promise<{
@@ -41,24 +39,31 @@ export class DuplicateHandlingModal
     if (res === null) {
       return {
         choice: "skip",
-        applyToAll: this.session.applyToAll,
+        applyToAll: this.applyToAll,
       };
     }
     return res;
   }
 
-  protected renderContent(contentEl: HTMLElement): void {
-    const container = contentEl;
-    container.addClass("duplicate-modal-container");
-    container.setAttr("aria-labelledby", "modal-title");
+  private canMerge(): boolean {
+    return this.match.matchType !== "exact" && this.match.canMergeSafely;
+  }
 
-    const sidebar = container.createDiv({
+  onOpen(): void {
+    const { contentEl, titleEl } = this;
+    titleEl.setText("");
+    contentEl.empty();
+    contentEl.addClass("duplicate-modal-container");
+    contentEl.addClass("duplicate-modal");
+    contentEl.setAttr("aria-labelledby", "modal-title");
+
+    const sidebar = contentEl.createDiv({
       cls: "duplicate-modal-sidebar",
     });
     // Set data attribute separately to satisfy stricter createDiv typings
     sidebar.setAttr("data-type", this.match.matchType);
 
-    const main = container.createDiv();
+    const main = contentEl.createDiv();
 
     const builder = new ModalContentBuilder(main);
     builder.addStatusHeader({
@@ -91,17 +96,19 @@ export class DuplicateHandlingModal
     }
 
     const settingsEl = main.createDiv("duplicate-settings");
-    createApplyToAllToggle(settingsEl, this.session);
+    createApplyToAllToggle(settingsEl, this.applyToAll, (value) => {
+      this.applyToAll = value;
+    });
 
     const isExactMatch = this.match.matchType === "exact";
-    const isMergeDisabled = isExactMatch || !this.match.canMergeSafely;
+    const isMergeDisabled = !this.canMerge();
     let mergeTooltip = "Performs a 3-way merge, combining your local edits with new highlights.";
     if (isExactMatch) mergeTooltip = "Merge is disabled because the content is identical.";
     else if (!this.match.canMergeSafely)
       mergeTooltip =
         "Merge is disabled. A snapshot of the previously imported version was not found.";
 
-    this.createButtonRow(main, [
+    createButtonRow(main, [
       {
         text: "Merge",
         icon: "git-merge",
@@ -138,44 +145,60 @@ export class DuplicateHandlingModal
     shortcuts.appendText(` to ${isMergeDisabled ? "Skip" : "Merge"}, `);
     shortcuts.createEl("kbd", { text: "Esc" });
     shortcuts.appendText(" to Skip");
-  }
 
-  private handleChoice(choice: DuplicateChoice) {
-    this.choice = choice;
-    // The toggle's onChange has already updated this.session.applyToAll
-    if (this.session.applyToAll) {
-      this.session.choice = choice;
-    }
-    this.resolveAndClose({
-      choice: this.choice,
-      applyToAll: this.session.applyToAll,
+    // Register keyboard shortcuts — handlers must return false to stop propagation
+    this.scope.register([], "Escape", () => {
+      this.handleChoice("skip");
+      return false;
     });
-  }
-
-  protected registerShortcuts(): void {
-    super.registerShortcuts();
-
-    // Custom behavior for this modal
-    this.registerShortcut([], "Escape", () => this.handleChoice("skip"));
-    this.registerShortcut([], "Enter", () => {
-      // Primary action: Merge if enabled, otherwise Skip
+    this.scope.register([], "Enter", () => {
       const primaryButton = this.contentEl.querySelector<HTMLButtonElement>(".cta:not([disabled])");
       if (primaryButton) {
         primaryButton.click();
       } else {
         this.handleChoice("skip");
       }
+      return false;
+    });
+    if (this.canMerge()) {
+      this.scope.register(["Mod"], "m", () => {
+        this.handleChoice("merge");
+        return false;
+      });
+    }
+    this.scope.register(["Mod"], "r", () => {
+      this.handleChoice("replace");
+      return false;
+    });
+    this.scope.register(["Mod"], "k", () => {
+      this.handleChoice("keep-both");
+      return false;
+    });
+    this.scope.register(["Mod"], "s", () => {
+      this.handleChoice("skip");
+      return false;
     });
 
-    this.registerShortcut(["Mod"], "m", () => this.handleChoice("merge"));
-    this.registerShortcut(["Mod"], "r", () => this.handleChoice("replace"));
-    this.registerShortcut(["Mod"], "k", () => this.handleChoice("keep-both"));
-    this.registerShortcut(["Mod"], "s", () => this.handleChoice("skip"));
+    // Set initial focus
+    requestAnimationFrame(() => {
+      const primaryBtn = this.contentEl.querySelector<HTMLElement>(".cta:not([disabled])");
+      if (primaryBtn) {
+        primaryBtn.focus();
+      } else {
+        this.contentEl.focus();
+      }
+    });
   }
 
-  protected getFocusElement(): HTMLElement | null {
-    // Resiliently find the primary action button to focus.
-    return this.contentEl.querySelector<HTMLElement>(".cta:not([disabled])");
+  private handleChoice(choice: DuplicateChoice) {
+    // Guard: merge can only be triggered when it's safe
+    if (choice === "merge" && !this.canMerge()) {
+      return;
+    }
+    this.resolveAndClose({
+      choice,
+      applyToAll: this.applyToAll,
+    });
   }
 
   private getMatchTypeLabel(): string {

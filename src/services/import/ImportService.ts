@@ -23,15 +23,13 @@ import type {
   ImportPlan,
   PlannerIO,
 } from "src/services/import/types";
-import type { InteractionService } from "src/services/ui/InteractionService";
-import { withProgress } from "src/services/ui/progress";
+import type {
+  InteractionService,
+  StaleLocationDecision,
+} from "src/services/interaction/InteractionService";
+import { withProgress } from "src/services/interaction/progress";
 import type { IndexCoordinator } from "src/services/vault/index/IndexCoordinator";
-import {
-  type DuplicateHandlingSession,
-  type LuaMetadata,
-  type StaleLocationSession,
-  Summary,
-} from "src/types";
+import { type LuaMetadata, Summary } from "src/types";
 import type { FileSystemService } from "../FileSystemService";
 import type { LoggingService } from "../LoggingService";
 import type { NoteEditorService } from "../parsing/NoteEditorService";
@@ -43,6 +41,10 @@ import type { NotePersistenceService } from "../vault/NotePersistenceService";
 export class ImportService {
   private readonly log;
   private readonly bookPipelineQueue = new KeyedQueue();
+  private staleLocationCache: {
+    choice: StaleLocationDecision;
+    applyToAll: boolean;
+  } | null = null;
 
   constructor(
     private readonly app: App,
@@ -128,10 +130,9 @@ export class ImportService {
   public execute(
     plan: ImportPlan,
     ctx: ImportContext,
-    session: DuplicateHandlingSession,
     opts?: { signal?: AbortSignal },
   ): Promise<ExecResult> {
-    return executeImportPlan(plan, ctx, session, this.buildExecutorIO(), opts);
+    return executeImportPlan(plan, ctx, this.buildExecutorIO(), opts);
   }
 
   // --- Orchestration Logic ---
@@ -168,7 +169,7 @@ export class ImportService {
     const metadataPaths = await withProgress(
       this.app,
       0,
-      (tick, signal) => this.device.findSdrDirectoriesWithMetadata({ signal }),
+      (_tick, signal) => this.device.findSdrDirectoriesWithMetadata({ signal }),
       {
         title: "Scanning KOReader device…",
         showWhenTotalIsZero: true,
@@ -189,10 +190,9 @@ export class ImportService {
       degradedScanCache = await this.dupFinder.buildDegradedScanCache();
     }
 
-    const sessions = {
-      duplicates: { applyToAll: false, choice: null },
-      staleLocations: { applyToAll: false, choice: null },
-    };
+    // Reset per-run caches
+    this.mergeHandler.resetApplyToAllCache();
+    this.staleLocationCache = null;
 
     let summary = Summary.empty();
     const timedOutTitles: string[] = [];
@@ -221,8 +221,7 @@ export class ImportService {
 
               const execResult = await this._runPipelineForItem(
                 initialCtx,
-                sessions,
-                degradedScanCache, // Pass the pre-scanned results
+                degradedScanCache,
                 signal,
               );
 
@@ -348,11 +347,6 @@ export class ImportService {
     metadataPath: string;
     existingNoteOverride?: TFile;
   }): Promise<{ changed: boolean; fileSummary: Summary }> {
-    const sessions = {
-      duplicates: { applyToAll: false, choice: null },
-      staleLocations: { applyToAll: false, choice: null },
-    };
-
     const initialCtx: ImportContext = {
       metadataPath: params.metadataPath,
       sdrPath: Pathing.systemDirname(params.metadataPath),
@@ -364,7 +358,7 @@ export class ImportService {
       warnings: [],
     };
 
-    const execResult = await this._runPipelineForItem(initialCtx, sessions, null);
+    const execResult = await this._runPipelineForItem(initialCtx, null);
 
     const fileSummary = Summary.addResult(Summary.empty(), execResult);
 
@@ -374,10 +368,6 @@ export class ImportService {
 
   private async _runPipelineForItem(
     initialCtx: ImportContext,
-    sessions: {
-      duplicates: DuplicateHandlingSession;
-      staleLocations: StaleLocationSession;
-    },
     degradedScanCache: Map<string, TFile[]> | null,
     signal?: AbortSignal,
   ): Promise<ExecResult> {
@@ -451,23 +441,39 @@ export class ImportService {
         let effectivePlan = plan;
 
         if (effectivePlan.kind === "AWAIT_STALE_LOCATION_CONFIRM") {
-          const choice = await this.interactionService.confirmStaleLocation(
-            {
-              title: "Existing Note Found in Different Folder",
-              message: `A note for "${effectivePlan.match.luaMetadata.docProps.title}" exists at "${effectivePlan.match.file.path}", outside your current highlights folder. Merge into the existing note?`,
-              session: sessions.staleLocations,
-            },
-            signal,
-          );
-
-          if (choice === "merge-stale") {
-            effectivePlan = { kind: "MERGE", match: effectivePlan.match };
-          } else if (choice === "create-new") {
-            // User wants a new note in the correct folder
-            effectivePlan = { kind: "CREATE" };
+          // Check internal apply-to-all cache first
+          if (this.staleLocationCache?.applyToAll && this.staleLocationCache?.choice) {
+            if (this.staleLocationCache.choice === "merge-stale") {
+              effectivePlan = { kind: "MERGE", match: effectivePlan.match };
+            } else if (this.staleLocationCache.choice === "create-new") {
+              effectivePlan = { kind: "CREATE" };
+            } else {
+              effectivePlan = { kind: "SKIP", reason: "USER_DECISION" };
+            }
           } else {
-            // 'skip-stale' or closed modal
-            effectivePlan = { kind: "SKIP", reason: "USER_DECISION" };
+            const staleResult = await this.interactionService.confirmStaleLocation(
+              {
+                title: "Existing Note Found in Different Folder",
+                message: `A note for "${effectivePlan.match.luaMetadata.docProps.title}" exists at "${effectivePlan.match.file.path}", outside your current highlights folder. Merge into the existing note?`,
+              },
+              signal,
+            );
+
+            if (staleResult.choice === "merge-stale") {
+              effectivePlan = { kind: "MERGE", match: effectivePlan.match };
+            } else if (staleResult.choice === "create-new") {
+              effectivePlan = { kind: "CREATE" };
+            } else {
+              effectivePlan = { kind: "SKIP", reason: "USER_DECISION" };
+            }
+
+            // Cache the result if apply-to-all was selected
+            if (staleResult.applyToAll) {
+              this.staleLocationCache = {
+                choice: staleResult.choice,
+                applyToAll: true,
+              };
+            }
           }
         }
 
@@ -485,7 +491,7 @@ export class ImportService {
 
         throwIfAborted(signal);
 
-        const execResult = await this.execute(effectivePlan, ctx, sessions.duplicates, { signal });
+        const execResult = await this.execute(effectivePlan, ctx, { signal });
 
         if (
           execResult.status === "created" ||

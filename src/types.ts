@@ -193,6 +193,11 @@ export interface KoreaderHighlightImporterSettings {
   maxBackupsPerNote: number;
   lastDeviceTimestamp?: string;
   scanTimeoutSeconds: number;
+  /**
+   * Tracks which version of built-in defaults was last applied.
+   * Increment when defaults change to enable one-time migrations.
+   */
+  defaultsVersion: number;
 }
 
 /** Import Indexing **/
@@ -232,15 +237,15 @@ export interface DuplicateScanResult {
 }
 
 export interface DuplicateHandlingSession {
-  applyToAll: boolean;
-  choice: DuplicateChoice | null;
+  readonly applyToAll: boolean;
+  readonly choice: DuplicateChoice | null;
 }
 
 export type StaleLocationChoice = "merge-stale" | "create-new" | "skip-stale";
 
 export interface StaleLocationSession {
-  applyToAll: boolean;
-  choice: StaleLocationChoice | null;
+  readonly applyToAll: boolean;
+  readonly choice: StaleLocationChoice | null;
 }
 
 export interface IDuplicateHandlingModal {

@@ -8,9 +8,9 @@ import { hasAnnotations, parse as parseMetadata } from "src/lib/parsing/luaParse
 import { Pathing } from "src/lib/pathing";
 import type KoreaderImporterPlugin from "src/main";
 import type { ImportService } from "src/services/import/ImportService";
-import type { InteractionService } from "src/services/ui/InteractionService";
-import { notifyOnError } from "src/services/ui/notificationUtils";
-import { withProgress } from "src/services/ui/progress";
+import type { InteractionService } from "src/services/interaction/InteractionService";
+import { notifyOnError } from "src/services/interaction/notificationUtils";
+import { withProgress } from "src/services/interaction/progress";
 import type { DeviceService } from "../device/DeviceService";
 import type { FileSystemService } from "../FileSystemService";
 import type { LoggingService } from "../LoggingService";
@@ -213,9 +213,9 @@ export class CommandManager {
                   5000,
                 );
               })
-              .catch((e: any) => {
+              .catch((e) => {
                 // Should be rare since notifyCmd swallows error into result; log just in case
-                console.error("Book refresh failed", e);
+                this.log.error("Book refresh failed", e);
               });
           }
           return true;
@@ -261,9 +261,9 @@ export class CommandManager {
                   5000,
                 );
               })
-              .catch((e: any) => {
+              .catch((e) => {
                 // Should be rare since notifyCmd swallows error into result; log just in case
-                console.error("Finalize failed", e);
+                this.log.error("Finalize failed", e);
               });
           }
           return true;
@@ -320,7 +320,6 @@ export class CommandManager {
    */
   async executeForceImport(): Promise<AppResult<void>> {
     this.device.clearCache();
-    this.plugin.statusBarManager?.clearCache();
     this.localIndexService.invalidateIndexCaches();
     await this.localIndexService.clearImportSource();
     return this.executeImport({ forceReimportAll: true });
@@ -395,7 +394,6 @@ export class CommandManager {
     this.log.info("Clearing caches on user request.");
     this.cacheManager.clear();
     this.device.clearCache();
-    this.plugin.statusBarManager?.clearCache();
     // Use centralized cache invalidation for index-related caches
     this.localIndexService.invalidateIndexCaches();
     await this.localIndexService.clearImportSource();
@@ -704,7 +702,6 @@ export class CommandManager {
     // 1) Clear in-memory caches and import source index so next import is fresh
     this.cacheManager.clear();
     this.device.clearCache();
-    this.plugin.statusBarManager?.clearCache();
     // Use centralized cache invalidation for index-related caches
     this.localIndexService.invalidateIndexCaches();
     await this.localIndexService.clearImportSource();

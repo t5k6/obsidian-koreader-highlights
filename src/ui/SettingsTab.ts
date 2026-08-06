@@ -1,8 +1,7 @@
-import { type App, debounce, PluginSettingTab } from "obsidian";
+import { type App, Component, debounce, PluginSettingTab } from "obsidian";
 import type KoreaderImporterPlugin from "src/main";
 
 import type { DebouncedFn } from "src/types";
-import { SectionStateManager } from "src/ui/settings/SectionStateManager";
 import type { SettingsSection } from "src/ui/settings/SettingsSection";
 import { AdvancedSettingsSection } from "src/ui/settings/sections/AdvancedSettingsSection";
 import { CoreSettingsSection } from "src/ui/settings/sections/CoreSettingsSection";
@@ -14,7 +13,12 @@ export class SettingsTab extends PluginSettingTab {
   public readonly koreaderPlugin: KoreaderImporterPlugin;
   private readonly debouncedSave: (() => void) & { cancel: () => void };
   private sections: SettingsSection[] = [];
-  private readonly stateManager: SectionStateManager;
+  /**
+   * Own Component lifecycle for section child management.
+   * PluginSettingTab is NOT a Component, so we own one explicitly
+   * to ensure section.onload() / onunload() actually run.
+   */
+  private readonly lifecycle = new Component();
 
   constructor(app: App, plugin: KoreaderImporterPlugin) {
     super(app, plugin);
@@ -25,7 +29,6 @@ export class SettingsTab extends PluginSettingTab {
       500,
       false,
     ) as DebouncedFn;
-    this.stateManager = new SectionStateManager();
 
     // We will instantiate sections in `display()` to ensure a fresh state on each render.
     this.koreaderPlugin.settingTab = this;
@@ -33,15 +36,11 @@ export class SettingsTab extends PluginSettingTab {
 
   display(): void {
     const { containerEl } = this;
-
-    this.stateManager.saveState(containerEl);
     containerEl.empty();
     containerEl.addClass("koreader-importer-settings");
 
-    // Clear previous children before creating new ones to avoid leaks
-    // This will unload all registered child components from the previous render (if supported by the base class).
-    // Use optional chaining to avoid type issues in environments where PluginSettingTab typings don't expose Component methods.
-    (this as any).unload?.();
+    // Tear down previous lifecycle (unloads all previous sections, triggers onunload)
+    this.lifecycle.unload();
 
     // Instantiate sections here
     this.sections = [
@@ -65,18 +64,21 @@ export class SettingsTab extends PluginSettingTab {
       ),
     ];
 
-    this.sections.forEach((section) => {
-      // Register section as a child so Obsidian manages its lifecycle automatically (if available)
-      (this as any).addChild?.(section);
+    for (const section of this.sections) {
+      this.lifecycle.addChild(section); // This triggers section.onload() via Component lifecycle
       section.display(containerEl);
-    });
+    }
 
-    this.stateManager.restoreState(containerEl);
+    this.lifecycle.load();
   }
 
   hide(): void {
+    // Flush any pending save before sections unload and cancel the debouncer
+    this.debouncedSave.cancel();
+    void this.koreaderPlugin.saveSettings();
+
     super.hide();
-    // Sections are registered as children; lifecycle clean-up is automatic.
+    this.lifecycle.unload();
     this.sections = [];
   }
 }

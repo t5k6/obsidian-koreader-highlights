@@ -4,47 +4,59 @@ import { Modal } from "obsidian";
  * Minimal promise-based modal base class.
  * Provides only the promise resolution infrastructure.
  * Subclasses handle their own rendering, shortcuts, and focus in `onOpen()`.
+ *
+ * Semantics: subclasses store their result via `finish()`; the caller's
+ * promise settles in `onClose()`, i.e. AFTER subclass cleanup has run.
  */
 export class PromiseModal<T> extends Modal {
+  private result: T | null = null;
+  private settled = false;
+  private opened = false;
   private resolvePromise: ((value: T | null) => void) | null = null;
-  private hasResolved = false;
 
   /**
    * Opens the modal and returns a promise that resolves with the result.
+   * Throws if the modal is already open (prevents stranding the first caller).
    */
-  async openAndAwaitResult(): Promise<T | null> {
+  openAndAwaitResult(): Promise<T | null> {
+    if (this.opened) {
+      throw new Error("PromiseModal is already open");
+    }
     return new Promise((resolve) => {
       this.resolvePromise = resolve;
-      this.hasResolved = false;
+      this.result = null;
+      this.settled = false;
+      this.opened = true;
       this.open();
     });
   }
 
-  onClose(): void {
-    if (this.resolvePromise && !this.hasResolved) {
-      this.resolvePromise(null);
-      this.resolvePromise = null;
-      this.hasResolved = true;
-    }
+  /** Stores the result. Ignored if the modal has already settled. */
+  protected setResult(result: T): void {
+    if (!this.settled) this.result = result;
   }
 
-  /**
-   * Resolves the modal with a result and closes it.
-   */
-  resolveAndClose(result: T): void {
-    if (this.hasResolved) return;
-    this.hasResolved = true;
-    if (this.resolvePromise) {
-      this.resolvePromise(result);
-      this.resolvePromise = null;
-    }
+  /** Stores the result and closes the modal; `onClose()` then settles the promise. */
+  protected finish(result: T): void {
+    this.setResult(result);
     this.close();
   }
 
   /**
-   * Cancels the modal (resolves with null) and closes it.
+   * Cancels the modal (resolves with null via `onClose`).
    */
   cancel(): void {
-    this.resolveAndClose(null as unknown as T);
+    this.close();
+  }
+
+  onClose(): void {
+    if (!this.settled) {
+      this.settled = true;
+      const resolve = this.resolvePromise;
+      this.resolvePromise = null;
+      this.opened = false;
+      resolve?.(this.result);
+    }
+    super.onClose();
   }
 }

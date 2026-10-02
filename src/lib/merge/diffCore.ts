@@ -1,6 +1,6 @@
 import { diff3Merge, type MergeRegion } from "node-diff3";
-import { compareAnnotations, getHighlightKey } from "src/lib/formatting/formatUtils";
-import type { Annotation } from "src/types";
+import { getAnnotationComparator, getHighlightKey } from "src/lib/formatting/formatUtils";
+import type { Annotation, HighlightSortOrder } from "src/types";
 
 // Extend node-diff3's MergeRegion type to include the ok and conflict properties
 declare module "node-diff3" {
@@ -54,9 +54,18 @@ export function formatConflictRegions(regions: MergeRegion<string>[]): {
   return { mergedBody: mergedLines.join("\n"), hasConflict };
 }
 
+/**
+ * Dedupes two annotation sets by highlight identity, then sorts with the comparator
+ * matching the requested order (default "page").
+ *
+ * Note: currently test-only — production merges use the diff3 text merge over rendered
+ * bodies (MergeHandler → noteCore.prepareForMerge). Kept for API consistency (plan v3 §7.2)
+ * so merged output matches what a fresh import of the same data would produce.
+ */
 export function mergeAnnotations(
   existing: readonly Annotation[],
   incoming: readonly Annotation[],
+  order: HighlightSortOrder = "page",
 ): Annotation[] {
   const map = new Map<string, Annotation>();
 
@@ -79,5 +88,5 @@ export function mergeAnnotations(
     }
   }
 
-  return Array.from(map.values()).sort(compareAnnotations);
+  return Array.from(map.values()).sort(getAnnotationComparator(order));
 }

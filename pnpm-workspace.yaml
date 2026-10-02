@@ -1,0 +1,5 @@
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - js-yaml@5.2.2
+  - lint-staged@17.5.0

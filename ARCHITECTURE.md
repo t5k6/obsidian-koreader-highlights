@@ -156,48 +156,32 @@ The repository layout encodes the architecture.
   - `DIContainer.ts` — Dependency injection container
   - `tokens.ts` — DI token definitions
   - `registerServices.ts` — Service registration (wires all layers)
-  
-  Former occupants (`PluginDataStore`, `MigrationManager`, `settingsSchema.ts`, `uidRules.ts`, `deepMerge.ts`) were relocated to their proper layers during the architectural audit (see `lib/` and `services/` below).
 
 - `services/` (**Stateful Shell**)
   Domain‑oriented services that orchestrate I/O, Core logic, and state.
-  - `services/vault/` — Vault integration (e.g. `IndexCoordinator`, `NotePersistenceService`, `DuplicateFinder`, `MergeHandler`, `VaultBookScanner`)
-  - `services/import/` — Import orchestration (`ImportService`, `importPlanner.ts`, `importExecutor.ts`, `types.ts` — flat, no subdirectories)
+  - `services/vault/` — Vault integration: index, persistence, duplicate detection, merge, scanning
+  - `services/import/` — Import orchestration (flat, no subdirectories)
   - `services/device/` — KOReader device discovery and validation
-  - `services/parsing/` — Hybrid services that combine `lib` logic with file access (`TemplateManager`, `NoteEditorService`)
-  - `services/command/` — Command registration and execution (`CommandManager`)
-  - `services/interaction/` — Shell services focused on user interaction and UI bridge (`InteractionService`, `IndexRebuildStatusService`, `notificationUtils`, `progress`)
-  - `services/MigrationManager.ts` — Multi‑phase data migration engine (moved from `core/` per architectural audit)
-  - `services/PluginDataStore.ts` — Persisted settings I/O (moved from `core/` per architectural audit)
+  - `services/parsing/` — Hybrid services combining `lib` logic with file access (templates, note editing)
+  - `services/command/` — Command registration and execution
+  - `services/interaction/` — UI bridge and user-interaction shell services
+  - `services/MigrationManager.ts` — Multi‑phase data migration engine
+  - `services/PluginDataStore.ts` — Persisted settings I/O
 
 - `lib/` (**Functional Core**)
   Framework‑agnostic, reusable logic, organized into semantic sub-packages. Also includes top-level modules for frequently-used pure functions:
-  - `lib/parsing/` — Lua AST processing and metadata extraction (`luaParser.ts`, `highlightExtractor.ts`)
-  - `lib/formatting/` — Date formatting, highlight styling, Markdown escaping, annotation grouping, and highlight key computation
-  - `lib/merge/` — 3-way merge implementation (`mergeCore.ts`, `diffCore.ts`)
-  - `lib/metadata/` — Book metadata normalization, field mapping, identity (book key generation), formatting, and text utilities
-  - `lib/strings/` — Domain-agnostic string manipulation primitives (HTML escaping, Markdown escaping, whitespace normalization)
-  - `lib/core/` — Result types, object utilities, timing helpers, cryptographic hashing (`crypto.ts`), deep merge (`deepMerge.ts`), UID generation/validation (`uidRules.ts`), settings schema normalization (`settingsSchema.ts`), plus cross-cutting interfaces:
-    - `Logger.ts` — Minimal `Logger` interface (`info`, `warn`, `error`) used to decouple `lib/` and `core/` modules from the concrete `LoggingService` in `services/`. Includes a `NoOpLogger` implementation for safe no-op logging.
-    - `FileAdapter.ts` — Minimal filesystem adapter interface (`rename`, `remove`, `writeBinary`, `readBinary`) used to decouple `lib/` retry utilities from Obsidian's `Vault` type.
-  - `lib/errors/` — Discriminated union of application failure types (`types.ts`, `mapper.ts`)
-  - `lib/concurrency/` — Low-level concurrency primitives (`runPool`, `KeyedQueue`, `withTimeout`, `retry`, `ConcurrentDatabase`, cancellation, scan utilities)
-  - `lib/cache/` — Centralized caching subsystem (`CacheManager`, `SimpleCache`, `memoizeAsync`)
-  - `lib/database/` — Pure SQLite utilities and shared types (`statisticsCore.ts`, `queryBuilders.ts`, `errorUtils.ts`, `types.ts`). `queryBuilders.ts` contains type-safe SQL query builders, execution helpers, and row mappers (moved from `services/vault/index/schema.ts`). `indexRepository.ts` was relocated to `services/vault/index/IndexRepository.ts` since it orchestrated real database transactions.
+  - `lib/parsing/` — Lua AST processing and metadata extraction
+  - `lib/formatting/` — Date formatting, highlight styling, Markdown escaping, annotation grouping
+  - `lib/merge/` — 3-way merge implementation
+  - `lib/metadata/` — Book metadata normalization, field mapping, identity, formatting, text utilities
+  - `lib/strings/` — Domain-agnostic string manipulation primitives
+  - `lib/core/` — Result types, object/timing utilities, crypto, deep merge, UID rules, settings schema, plus cross-cutting minimal interfaces (`Logger`, `FileAdapter`) that decouple `lib/` from Obsidian
+  - `lib/errors/` — Discriminated union of application failure types
+  - `lib/concurrency/` — Low-level concurrency primitives (`runPool`, `KeyedQueue`, `withTimeout`, `retry`, `ConcurrentDatabase`)
+  - `lib/cache/` — Centralized caching subsystem
+  - `lib/database/` — Pure SQLite utilities and shared types
   - `lib/obsidian/` — Narrow adapters and type guards for Obsidian types
-  - Top-level `lib/*.ts` files — Standalone pure modules for common operations:
-    - `backupCore.ts` - Backup filename parsing and path hash computation
-    - `cache.ts` - Re-exports from `lib/cache/` for convenient importing
-    - `collections.ts` - Async iteration utilities
-    - `data-integrity.ts` - File write verification via SHA-1 checksums
-    - `duplicatesCore.ts` - Annotation diffing, match classification, and ranking
-    - `frontmatter.ts` - Frontmatter generation and manipulation
-    - `kohlMarkers.ts` - KOHL comment marker creation, conversion, and removal
-    - `noteCore.ts` - Note content parsing, reconstruction, and frontmatter equality
-    - `pathing.ts` - Path normalization, slug generation, and Obsidian path utilities
-    - `snapshotCore.ts` - Snapshot filename generation and parsing
-    - `templateCore.ts` - Template compilation and rendering
-    - `traversal.ts` - Depth-first file tree traversal
+  - Top-level `lib/*.ts` files — Standalone pure modules (see each module's docstring)
 
 - `ui/` (**Stateful Shell**)
   Obsidian-specific UI components:
@@ -222,12 +206,12 @@ To keep the architecture enforceable and reviewable:
   - **Provides:** DI and wiring; no plugin‑specific business logic.
 - `services/*`
   - **May depend on:** `lib/*`, `core/*`, other `services/*` where it does not create cycles.
-  - **Must not depend on:** `ui/*` components directly (UI integration goes through narrow abstractions).
+  - **Must not depend on:** `ui/*` components directly; the only sanctioned exception is `services/interaction/*`, which is the UI bridge.
 - `ui/*`
   - **May depend on:** `services/*`, `lib/*`.
   - **Must not be depended on by:** `services/*` or `lib/*`.
 
-If a change violates these rules, the design should be reconsidered. These boundaries are intentional.
+These rules are enforced by `dependency-cruiser` (see `.dependency-cruiser.cjs`, run via `pnpm depcruise` and CI). If a change violates them, the design should be reconsidered.
 
 ---
 
@@ -484,6 +468,8 @@ Note file paths are volatile. Safe merging requires a stable identity and a know
 **Solution**
 `NotePersistenceService` centralizes identity and history around the **`kohl-uid`** — a stable, path‑independent identity stored in every note's frontmatter. (See [kohl_uid.md](./kohl_uid.md) for the full report on how it is used and why it is needed.)
 
+Internally it is a thin **facade** over four sub-stores in `src/services/vault/persistence/`: `IdentityStore`, `SnapshotStore`, `BackupStore`, and `NoteWriter`. All stores share a single `KeyedQueue` so `file:` and `snapshot:` lock keys serialize across store boundaries.
+
 1. **Identity (`kohl-uid`)**
    - An **RFC 4122 UUID v4**, generated from `crypto.getRandomValues` by `lib/core/uidRules.ts` and stored in frontmatter under `KOHL_UID_KEY` (`src/constants.ts`).
    - **Canonicalized on every read**: `lib/core/uidRules.ts` normalizes values via `normalizeUid()` (trim + lowercase + validate), so whitespace/case variants resolve to the same identity, snapshot filename, and lock key.
@@ -515,7 +501,11 @@ Note file paths are volatile. Safe merging requires a stable identity and a know
 
 **Key Files**
 
-- `src/services/vault/NotePersistenceService.ts` — UID/snapshot authority
+- `src/services/vault/NotePersistenceService.ts` — facade / UID-snapshot authority
+- `src/services/vault/persistence/IdentityStore.ts` — UID read/assign/reassign
+- `src/services/vault/persistence/SnapshotStore.ts` — snapshot write/read/GC keyed by UID
+- `src/services/vault/persistence/BackupStore.ts` — backup creation, retention, restore
+- `src/services/vault/persistence/NoteWriter.ts` — atomic note create/update orchestration
 - `src/lib/snapshotCore.ts` — snapshot naming, integrity, backup filename generation
 - `src/lib/core/uidRules.ts` — UUID v4 generation, canonicalization (`normalizeUid`), validation, frontmatter extraction/update
 - `src/lib/backupCore.ts` — backup filename parsing and UID‑based grouping
@@ -860,19 +850,6 @@ The `DeviceService` does **not** cache the stats DB path itself (no `cachedDbPat
 - The `ConcurrentDatabase` instance is memoized via `asyncLazy` — the DB is loaded into memory once and reused.
 - `findSdrDirectoriesWithMetadata()` is memoized via `memoizeAsync` using the scan path as key.
 - Named caches (`device.sdr.dirPromise`, `device.sdr.metaName`, `device.stats.derived`) are created through `CacheManager` and cleared on settings changes or explicit `clearCache()` calls.
-
-```ts
-async getStatsDbPath(): Promise<string | null> {
-    const scanPath = await this._validateScanPath();
-    if (!scanPath) return null;
-
-    const override = this.settings.statsDbPathOverride?.trim();
-    if (override) {
-      return (await this.fs.nodeFileExists(override)) ? override : null;
-    }
-    return this.findStatsDatabase(scanPath);
-}
-```
 
 ---
 

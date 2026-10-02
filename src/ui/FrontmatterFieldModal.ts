@@ -1,31 +1,17 @@
 import { type App, Notice, Setting } from "obsidian";
+import { canonicalFieldKey, toFriendlyFieldKey } from "../lib/metadata/fieldMapping";
+import { FIELD_OPTIONS } from "../lib/metadata/fieldOptions";
 import type { FrontmatterSettings } from "../types";
 import { PromiseModal } from "./PromiseModal";
+import { focusFirstIn, setupDialog } from "./utils/modalComponents";
 
 /**
  * Modal for managing which frontmatter fields are enabled/disabled.
+ * Checked fields are EXCLUDED from generated frontmatter.
  */
 export class FrontmatterFieldModal extends PromiseModal<FrontmatterSettings> {
   private currentSettings!: FrontmatterSettings;
   private fieldStates: Record<string, boolean> = {};
-  private readonly fieldOptions = [
-    { id: "description", name: "Description" },
-    { id: "keywords", name: "Keywords" },
-    { id: "series", name: "Series" },
-    { id: "language", name: "Language" },
-    { id: "pages", name: "Page Count" },
-    { id: "rating", name: "Rating (Stars)" },
-    { id: "lastRead", name: "Last Read Date" },
-    { id: "firstRead", name: "First Read Date" },
-    { id: "readTime", name: "Read Time" },
-    { id: "progress", name: "Reading Progress (%)" },
-    { id: "readingStatus", name: "Reading Status" },
-    { id: "readingStreak", name: "Reading Streak" },
-    { id: "averageTimePerPage", name: "Avg. Time Per Page" },
-    { id: "avgSessionDuration", name: "Avg. Session Duration" },
-    { id: "highlightCount", name: "Highlight Count" },
-    { id: "noteCount", name: "Note Count" },
-  ];
 
   constructor(
     app: App,
@@ -37,13 +23,17 @@ export class FrontmatterFieldModal extends PromiseModal<FrontmatterSettings> {
   onOpen(): void {
     const { contentEl, titleEl } = this;
     titleEl.setText("Manage Frontmatter Fields");
+    setupDialog(this);
 
     // Deep copy to avoid mutating settings until save.
     this.currentSettings = JSON.parse(JSON.stringify(this.initialSettings));
 
-    // Initialize field states from the current settings
-    for (const field of this.fieldOptions) {
-      this.fieldStates[field.id] = this.currentSettings.disabledFields.includes(field.id);
+    // Initialize field states from the current settings. Both sides are
+    // canonicalised so hand-edited spellings ("Status", "readingstatus", …)
+    // match the canonical toggle ids and show the correct state.
+    const disabled = new Set(this.currentSettings.disabledFields.map(canonicalFieldKey));
+    for (const field of FIELD_OPTIONS) {
+      this.fieldStates[field.id] = disabled.has(canonicalFieldKey(field.id));
     }
 
     contentEl.setAttribute("aria-labelledby", "frontmatter-title");
@@ -59,12 +49,15 @@ export class FrontmatterFieldModal extends PromiseModal<FrontmatterSettings> {
       cls: "frontmatter-description",
     });
 
-    for (const field of this.fieldOptions) {
-      new Setting(contentEl).setName(field.name).addToggle((toggle) =>
-        toggle.setValue(this.fieldStates[field.id]).onChange((isDisabled) => {
-          this.fieldStates[field.id] = isDisabled;
-        }),
-      );
+    for (const field of FIELD_OPTIONS) {
+      new Setting(contentEl)
+        .setName(field.name)
+        .setDesc(`Frontmatter key: ${toFriendlyFieldKey(field.id)}`)
+        .addToggle((toggle) =>
+          toggle.setValue(this.fieldStates[field.id]).onChange((isDisabled) => {
+            this.fieldStates[field.id] = isDisabled;
+          }),
+        );
     }
 
     contentEl.createEl("h3", { text: "Custom Fields" });
@@ -106,7 +99,7 @@ export class FrontmatterFieldModal extends PromiseModal<FrontmatterSettings> {
       });
     }).controlEl;
 
-    const suggestedFields = ["rating", "genre", "publisher"];
+    const suggestedFields = ["genre", "publisher"];
 
     input.setAttribute("list", "field-suggestions");
     const datalist = contentEl.createEl("datalist");
@@ -130,9 +123,16 @@ export class FrontmatterFieldModal extends PromiseModal<FrontmatterSettings> {
             return;
           }
 
-          // Check for duplicates
-          if (this.currentSettings.customFields.includes(newFieldValue)) {
+          // Check for duplicates (case-insensitive) and collisions with
+          // built-in canonical/friendly keys so a custom "Rating" cannot
+          // shadow the built-in field in YAML.
+          const lower = newFieldValue.toLowerCase();
+          if (this.currentSettings.customFields.some((f) => f.toLowerCase() === lower)) {
             new Notice("Field already exists");
+            return;
+          }
+          if (canonicalFieldKey(newFieldValue) !== newFieldValue) {
+            new Notice(`"${newFieldValue}" collides with a built-in frontmatter field`);
             return;
           }
 
@@ -153,16 +153,25 @@ export class FrontmatterFieldModal extends PromiseModal<FrontmatterSettings> {
       .addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.cancel()));
 
     // Set focus to first control
-    requestAnimationFrame(() => {
-      const firstToggle = contentEl.querySelector('input[type="checkbox"]') as HTMLElement;
-      if (firstToggle) firstToggle.focus();
-    });
+    focusFirstIn(
+      contentEl,
+      (contentEl.querySelector('input[type="checkbox"]') as HTMLElement) ?? null,
+    );
   }
 
   private handleSave() {
-    this.currentSettings.disabledFields = Object.entries(this.fieldStates)
+    // Preserve entries the modal doesn't manage (custom fields, any key a user
+    // hand-edited that isn't a built-in toggle) so they are not silently dropped.
+    const managed = new Set(FIELD_OPTIONS.map((f) => canonicalFieldKey(f.id)));
+    const passthrough = this.currentSettings.disabledFields.filter(
+      (f) => !managed.has(canonicalFieldKey(f)),
+    );
+
+    const toggled = Object.entries(this.fieldStates)
       .filter(([, isDisabled]) => isDisabled)
       .map(([id]) => id);
-    this.resolveAndClose(this.currentSettings);
+
+    this.currentSettings.disabledFields = [...new Set([...passthrough, ...toggled])];
+    this.finish(this.currentSettings);
   }
 }

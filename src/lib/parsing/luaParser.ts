@@ -16,6 +16,7 @@ import type { Annotation, DocProps, DrawerType, LuaMetadata, PositionObject } fr
 import { DRAWER_TYPES } from "src/types";
 import { z } from "zod";
 import { normalizeFieldKey } from "../metadata/fieldMapping";
+import { normalizeWhitespace } from "../strings/stringUtils";
 
 // ============================================================================
 // 1. Generic Lua AST -> JS Value Converter
@@ -291,6 +292,34 @@ const toDrawerType = (s: string): DrawerType | null => {
   return (DRAWER_TYPES as readonly string[]).includes(v) ? (v as DrawerType) : null;
 };
 
+/**
+ * Matches KOReader's auto-generated booknote for empty notes
+ * (readerhighlight `addNote` with empty input): `Page <pageno> <text> @ <datetime>`.
+ *
+ * These are not user-authored notes: the payload duplicates the annotation's own
+ * text, so importing them as `note` renders a redundant "book note" block that
+ * repeats the highlight. Detection is strict on purpose:
+ * - the trailing `@ <datetime>` suffix is mandatory;
+ * - the middle must equal the annotation's text (whitespace-normalized), so a
+ *   genuine note that merely starts with "Page N" is never stripped.
+ */
+const AUTO_BOOKNOTE_PATTERN = /^(Page \d+ )([\s\S]*?)( @ [^@]+)$/;
+
+export function isAutoBooknoteNote(note: string, text: string): boolean {
+  const match = AUTO_BOOKNOTE_PATTERN.exec(note);
+  if (!match) return false;
+  return normalizeWhitespace(match[2]) === normalizeWhitespace(text);
+}
+
+/**
+ * Returns the annotation's note unless it is a KOReader auto-booknote echo of
+ * the highlight text (see isAutoBooknoteNote), in which case it returns "".
+ */
+function resolveAnnotationNote(note: unknown, text: string): string {
+  if (typeof note !== "string" || note.trim() === "") return "";
+  return isAutoBooknoteNote(note, text) ? "" : note;
+}
+
 function mapAnnotation(raw: unknown, pageFallback: number): Annotation | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
 
@@ -304,6 +333,7 @@ function mapAnnotation(raw: unknown, pageFallback: number): Annotation | null {
 
   let note = (normalized.note ?? normalized.notes ?? "") as unknown;
   if (Array.isArray(note)) note = note.join("\n");
+  const resolvedNote = resolveAnnotationNote(String(note), text);
 
   let drawer: DrawerType | undefined;
   if (typeof normalized.drawer === "string") {
@@ -315,7 +345,7 @@ function mapAnnotation(raw: unknown, pageFallback: number): Annotation | null {
 
   return {
     text,
-    note: String(note),
+    note: resolvedNote,
     pageno,
     pageref: typeof normalized.pageref === "string" ? normalized.pageref : undefined,
     chapter: typeof normalized.chapter === "string" ? normalized.chapter : undefined,

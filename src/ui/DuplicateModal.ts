@@ -1,8 +1,11 @@
 import type { App } from "obsidian";
+import { setIcon } from "obsidian";
 import {
   createApplyToAllToggle,
   createButtonRow,
-  ModalContentBuilder,
+  focusFirstIn,
+  registerEnterActivatesCta,
+  setupDialog,
 } from "src/ui/utils/modalComponents";
 import type {
   DuplicateChoice,
@@ -53,6 +56,7 @@ export class DuplicateHandlingModal
     const { contentEl, titleEl } = this;
     titleEl.setText("");
     contentEl.empty();
+    setupDialog(this);
     contentEl.addClass("duplicate-modal-container");
     contentEl.addClass("duplicate-modal");
     contentEl.setAttr("aria-labelledby", "modal-title");
@@ -65,18 +69,11 @@ export class DuplicateHandlingModal
 
     const main = contentEl.createDiv();
 
-    const builder = new ModalContentBuilder(main);
-    builder.addStatusHeader({
-      title: this.title,
-      badge: { type: this.match.matchType, label: this.getMatchTypeLabel() },
-      headingLevel: 2,
-    });
-    const h2 = main.querySelector("h2");
-    if (h2) h2.setAttr("id", "modal-title");
+    this.renderStatusHeader(main);
 
     const msg = main.createDiv("duplicate-message");
     msg.createEl("p", { text: this.message });
-    builder.addFilePath(this.match.file.path, () =>
+    this.renderFilePath(main, this.match.file.path, () =>
       this.app.workspace.openLinkText(this.match.file.path, "", false),
     );
 
@@ -92,7 +89,7 @@ export class DuplicateHandlingModal
           text: `This import will update ${this.match.modifiedHighlights} existing highlight(s).`,
           type: "modify",
         });
-      builder.addStatsList("Summary of Changes", items);
+      this.renderStatsList(main, "Summary of Changes", items);
     }
 
     const settingsEl = main.createDiv("duplicate-settings");
@@ -151,15 +148,7 @@ export class DuplicateHandlingModal
       this.handleChoice("skip");
       return false;
     });
-    this.scope.register([], "Enter", () => {
-      const primaryButton = this.contentEl.querySelector<HTMLButtonElement>(".cta:not([disabled])");
-      if (primaryButton) {
-        primaryButton.click();
-      } else {
-        this.handleChoice("skip");
-      }
-      return false;
-    });
+    registerEnterActivatesCta(this);
     if (this.canMerge()) {
       this.scope.register(["Mod"], "m", () => {
         this.handleChoice("merge");
@@ -180,14 +169,43 @@ export class DuplicateHandlingModal
     });
 
     // Set initial focus
-    requestAnimationFrame(() => {
-      const primaryBtn = this.contentEl.querySelector<HTMLElement>(".cta:not([disabled])");
-      if (primaryBtn) {
-        primaryBtn.focus();
-      } else {
-        this.contentEl.focus();
-      }
+    focusFirstIn(
+      this.contentEl,
+      this.contentEl.querySelector<HTMLElement>(".mod-cta:not([disabled])"),
+    );
+  }
+
+  private renderStatusHeader(container: HTMLElement): void {
+    const header = container.createDiv("modal-status-header");
+    const h2 = header.createEl("h2", { text: this.title });
+    h2.id = "modal-title";
+    const badge = header.createEl("span", {
+      cls: "badge",
+      text: this.getMatchTypeLabel(),
     });
+    badge.dataset.type = this.match.matchType;
+  }
+
+  private renderFilePath(container: HTMLElement, path: string, onClick: () => void): void {
+    const pathLine = container.createDiv("modal-file-path");
+    setIcon(pathLine.createSpan(), "file-text");
+    const pathEl = pathLine.createSpan({ text: path });
+    pathEl.addClass("mod-clickable");
+    pathEl.onclick = onClick;
+  }
+
+  private renderStatsList(
+    container: HTMLElement,
+    title: string,
+    items: Array<{ text: string; type?: "add" | "modify" | "info" }>,
+  ): void {
+    const section = container.createDiv("modal-stats");
+    section.createEl("h4", { text: title });
+    const list = section.createEl("ul");
+    for (const item of items) {
+      const li = list.createEl("li", { text: item.text });
+      if (item.type) li.dataset.changeType = item.type;
+    }
   }
 
   private handleChoice(choice: DuplicateChoice) {
@@ -195,7 +213,7 @@ export class DuplicateHandlingModal
     if (choice === "merge" && !this.canMerge()) {
       return;
     }
-    this.resolveAndClose({
+    this.finish({
       choice,
       applyToAll: this.applyToAll,
     });

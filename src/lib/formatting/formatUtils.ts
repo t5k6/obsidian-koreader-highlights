@@ -3,7 +3,8 @@ import { err, ok, type Result } from "src/lib/core/result";
 import type { CfiParseError } from "src/lib/errors/types";
 import { positionKey } from "src/lib/parsing/luaParser";
 import { normalizeWhitespace } from "src/lib/strings/stringUtils";
-import type { Annotation, PositionObject } from "src/types";
+import type { Annotation, HighlightSortOrder, PositionObject } from "src/types";
+import { parseKoReaderDatetime } from "./dateUtils";
 
 interface CfiParts {
   fullPath: string;
@@ -136,7 +137,58 @@ export function areHighlightsSuccessive(
 }
 
 /**
- * Comparison function for sorting annotations.
+ * Numeric-aware ordering of two annotations' START positions (pos0): digit runs in the node
+ * path compared component-by-component (so /10/2.5 > /2/2.5, unlike a lexical compare), then
+ * path length, then lexical, then offset within the same node.
+ *
+ * Extracted once so page-mode sorting, datetime-mode sorting, and the datetime-mode grouping
+ * guard cannot drift apart (plan v3 §5).
+ *
+ * @returns Negative/zero/positive like a comparator, or null when either side's pos0 is
+ *          missing or unparseable (callers decide fail-open vs fail-closed).
+ */
+export function compareAnnotationStartPositions(a: Annotation, b: Annotation): number | null {
+  const posA = parsePosition(a?.pos0);
+  const posB = parsePosition(b?.pos0);
+  if (!posA || !posB) return null;
+
+  if (posA.node !== posB.node) {
+    const keyA = (posA.node.match(/\d+/g) || []).map(Number);
+    const keyB = (posB.node.match(/\d+/g) || []).map(Number);
+    for (let i = 0; i < Math.min(keyA.length, keyB.length); i++) {
+      if (keyA[i] !== keyB[i]) {
+        return keyA[i] - keyB[i];
+      }
+    }
+    const lenDiff = keyA.length - keyB.length;
+    if (lenDiff !== 0) return lenDiff;
+    return posA.node.localeCompare(posB.node);
+  }
+  return posA.offset - posB.offset;
+}
+
+/**
+ * Location ladder shared by both sort orders: page number, then start position.
+ * Never returns null — the pageno primary key is always present on an Annotation.
+ */
+export function compareAnnotationLocation(a: Annotation, b: Annotation): number {
+  if (a.pageno !== b.pageno) {
+    return a.pageno - b.pageno;
+  }
+  const startPos = compareAnnotationStartPositions(a, b);
+  if (startPos !== null && startPos !== 0) return startPos;
+  if (startPos === null) {
+    // Position presence: an annotation WITH a parseable position sorts first.
+    const posA = parsePosition(a?.pos0);
+    const posB = parsePosition(b?.pos0);
+    if (posA && !posB) return -1;
+    if (!posA && posB) return 1;
+  }
+  return 0;
+}
+
+/**
+ * Comparison function for sorting annotations (PAGE mode).
  * Sorts by: page number, position on page, then datetime.
  * @param a - First annotation
  * @param b - Second annotation
@@ -180,17 +232,60 @@ export function compareAnnotations(a: Annotation, b: Annotation): number {
   }
 
   // Fallback sort: datetime, for identical positions.
-  try {
-    const dateA = new Date(a.datetime).getTime();
-    const dateB = new Date(b.datetime).getTime();
-    if (!Number.isNaN(dateA) && !Number.isNaN(dateB)) {
-      return dateA - dateB;
-    }
-  } catch (_e) {
-    // ignore invalid date formats
+  // Route through the strict KOReader parser (plan v3 §5 drive-by): the native
+  // "YYYY-MM-DD HH:MM:SS" form is implementation-defined under `new Date` and yields
+  // Invalid Date on WebKit/iOS. Semantics preserved: compare when both parse, else 0.
+  const timeA = parseKoReaderDatetime(a.datetime)?.getTime();
+  const timeB = parseKoReaderDatetime(b.datetime)?.getTime();
+  if (timeA !== undefined && timeB !== undefined && timeA !== timeB) {
+    return timeA - timeB;
   }
 
   return 0;
+}
+
+/**
+ * Comparison function for sorting annotations in DATETIME mode (issue #36, plan v3 §5).
+ * Ladder: valid creation timestamp ascending (invalid/missing sorts LAST) →
+ * location (pageno → start-position ladder) → raw datetime string by code-point order
+ * (NOT localeCompare, which is ICU/locale-dependent) → 0 (stable-sort tie).
+ *
+ * Note: this orders within chapter sections; note-wide order remains chapter-sectioned
+ * (plan v3 §1 product decision).
+ */
+export function compareAnnotationsByDatetime(a: Annotation, b: Annotation): number {
+  if (!a || !b) return 0;
+
+  const timeA = parseKoReaderDatetime(a?.datetime)?.getTime();
+  const timeB = parseKoReaderDatetime(b?.datetime)?.getTime();
+
+  // Invalid/missing timestamps sort last (treated as +Infinity).
+  if (timeA !== undefined || timeB !== undefined) {
+    if (timeA === undefined) return 1;
+    if (timeB === undefined) return -1;
+    if (timeA !== timeB) return timeA - timeB;
+  }
+
+  const location = compareAnnotationLocation(a, b);
+  if (location !== 0) return location;
+
+  // Final deterministic tiebreak for otherwise indistinguishable annotations
+  // (e.g. both invalid dates + equal positions): raw string code-point compare.
+  const rawA = a?.datetime ?? "";
+  const rawB = b?.datetime ?? "";
+  if (rawA !== rawB) return rawA < rawB ? -1 : 1;
+
+  return 0;
+}
+
+/**
+ * Returns the annotation comparator for the configured sort order (plan v3 §5).
+ * Defaults to the historical page-mode comparator.
+ */
+export function getAnnotationComparator(
+  order: HighlightSortOrder = "page",
+): (a: Annotation, b: Annotation) => number {
+  return order === "datetime" ? compareAnnotationsByDatetime : compareAnnotations;
 }
 
 /**

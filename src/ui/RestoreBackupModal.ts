@@ -1,7 +1,12 @@
-import { type App, Notice, type TFile } from "obsidian";
+import { type App, type ButtonComponent, Notice, type TFile } from "obsidian";
 import { isErr } from "src/lib/core/result";
 import type { BackupInfo, NotePersistenceService } from "src/services/vault/NotePersistenceService";
-import { createButtonRow } from "src/ui/utils/modalComponents";
+import {
+  createButtonRow,
+  focusFirstIn,
+  registerEnterActivatesCta,
+  setupDialog,
+} from "src/ui/utils/modalComponents";
 import { InteractionModal } from "./InteractionModal";
 import { PromiseModal } from "./PromiseModal";
 import { SuggestionList } from "./SuggestionList";
@@ -14,6 +19,9 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
   private suggestionList: SuggestionList<BackupInfo> | null = null;
   private previewEl: HTMLElement | null = null;
   private selectedBackup: BackupInfo | null = null;
+  private previewRequestId = 0;
+  private restoring = false;
+  private restoreButton: ButtonComponent | null = null;
 
   constructor(
     app: App,
@@ -27,6 +35,7 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
     const { contentEl, titleEl } = this;
     contentEl.empty();
     titleEl.setText("Restore Note from Backup");
+    setupDialog(this);
     contentEl.addClass("restore-backup-modal");
     contentEl.setAttr("aria-label", "Restore note from backup dialog");
 
@@ -97,7 +106,7 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
     // Create footer with buttons
     const footerEl = contentEl.createDiv({ cls: "modal-footer" });
 
-    createButtonRow(footerEl, [
+    const [, restoreButton] = createButtonRow(footerEl, [
       {
         text: "Cancel",
         onClick: () => this.cancel(),
@@ -115,29 +124,16 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
         tooltip: "Select a backup to enable restore",
       },
     ]);
+    this.restoreButton = restoreButton;
 
     // Activate keyboard navigation for the suggestion list
     this.suggestionList.activate();
 
     // Register Enter key
-    this.scope.register([], "Enter", () => {
-      if (this.selectedBackup) {
-        this.handleRestore();
-      }
-      return false;
-    });
+    registerEnterActivatesCta(this);
 
     // Set initial focus
-    requestAnimationFrame(() => {
-      const focusable = this.contentEl.querySelector<HTMLElement>(
-        'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex="0"]',
-      );
-      if (focusable) {
-        focusable.focus();
-      } else {
-        this.contentEl.focus();
-      }
-    });
+    focusFirstIn(contentEl);
 
     // Load backups
     this.loadBackups();
@@ -151,6 +147,8 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
     }
     this.previewEl = null;
     this.selectedBackup = null;
+    this.restoreButton = null;
+    this.previewRequestId++; // invalidate any in-flight preview loads
     super.onClose();
   }
 
@@ -183,9 +181,14 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
   private async loadPreview(backup: BackupInfo): Promise<void> {
     if (!this.previewEl) return;
 
+    const requestId = ++this.previewRequestId;
+
     try {
       // Read backup content via adapter (files in .obsidian aren't accessible via vault.read)
       const content = await this.app.vault.adapter.read(backup.path);
+
+      // Drop stale renders: a newer selection (or close) superseded this request
+      if (requestId !== this.previewRequestId || !this.previewEl) return;
 
       // Clear preview
       this.previewEl.empty();
@@ -213,6 +216,7 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
         cls: "preview-line-count",
       });
     } catch (error) {
+      if (requestId !== this.previewRequestId || !this.previewEl) return;
       console.error("Failed to load backup preview:", error);
       this.previewEl.empty();
       this.previewEl.createEl("p", {
@@ -223,21 +227,21 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
   }
 
   private updateRestoreButton(enabled: boolean): void {
-    const restoreButton = this.contentEl.querySelector<HTMLButtonElement>(".modal-footer .cta");
-    if (restoreButton) {
-      restoreButton.disabled = !enabled;
-      restoreButton.title = enabled
-        ? "Restore from selected backup"
-        : "Select a backup to enable restore";
-    }
+    if (!this.restoreButton) return;
+    this.restoreButton.setDisabled(!enabled);
+    this.restoreButton.setTooltip(
+      enabled ? "Restore from selected backup" : "Select a backup to enable restore",
+    );
   }
 
   private async handleRestore(): Promise<void> {
+    if (this.restoring) return; // reentrancy guard (Enter spam during confirm/restore)
     if (!this.selectedBackup) {
       new Notice("Please select a backup to restore.", 4000);
       return;
     }
 
+    this.restoring = true;
     try {
       // Show confirmation dialog
       const confirmed = await this.showConfirmationDialog();
@@ -257,12 +261,14 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
 
       // Success
       new Notice(`Successfully restored ${this.targetFile.basename} from backup.`, 5000);
-      this.resolveAndClose({
+      this.finish({
         backupPath: this.selectedBackup.path,
       });
     } catch (error) {
       console.error("Restore failed:", error);
       new Notice("Restore failed. Check console for details.", 5000);
+    } finally {
+      this.restoring = false;
     }
   }
 
@@ -274,7 +280,7 @@ export class RestoreBackupModal extends PromiseModal<RestoreBackupModalResult> {
         "",
         `Backup: ${this.selectedBackup?.formattedTime}`,
         `File: ${this.targetFile.basename}`,
-      ].join("\n"),
+      ],
       ctaText: "Restore",
       cancelText: "Cancel",
     });

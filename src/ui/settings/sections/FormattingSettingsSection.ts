@@ -1,5 +1,6 @@
 import { Setting } from "obsidian";
 import { Pathing } from "src/lib/pathing";
+import type { HighlightSortOrder } from "src/types";
 import { FrontmatterFieldModal } from "src/ui/FrontmatterFieldModal";
 import { renderValidationError } from "src/ui/utils/modalComponents";
 import { SettingsSection } from "../SettingsSection";
@@ -59,6 +60,28 @@ export class FormattingSettingsSection extends SettingsSection {
     );
 
     containerEl.createEl("h4", { text: "Note Formatting" });
+
+    // Plan v3 §11: wording is normative — never describe datetime mode as global
+    // "creation order" (chapter sections stay grouped and ordered by earliest highlight).
+    new Setting(containerEl)
+      .setName("Sort highlights within chapters by")
+      .setDesc(
+        "Page number = book order. Date & time = the order highlights were made, within each " +
+          "chapter section. Chapter sections always stay grouped and ordered by their earliest " +
+          "highlight. Applies when a note is imported; merging keeps your local edits, so " +
+          "heavily edited notes may not be fully reordered. A merged block's date shows when " +
+          "its first (earliest) highlight was made.",
+      )
+      .addDropdown((dropdown) => {
+        dropdown
+          .addOption("page", "Page number (book order)")
+          .addOption("datetime", "Date & time (within each chapter)")
+          .setValue(settings.highlightSortOrder)
+          .onChange(async (value) => {
+            settings.highlightSortOrder = value as HighlightSortOrder;
+            this.debouncedSave();
+          });
+      });
 
     new Setting(containerEl)
       .setName("Use custom file name template")

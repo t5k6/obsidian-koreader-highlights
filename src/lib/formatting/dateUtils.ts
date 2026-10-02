@@ -68,10 +68,129 @@ function toLocaleDateSafe(date: Date, locale: string | undefined): Result<string
   }
 }
 
+/**
+ * Strictly parses the two KOReader datetime formats (plan v3 §4, issue #36):
+ * - Native:   "YYYY-MM-DD HH:MM:SS" (optionally ".sss") → constructed as LOCAL time,
+ *             matching KOReader's naive `os.date` output.
+ * - ISO 8601: "YYYY-MM-DDTHH:MM:SS" (optionally ".sss" and a zone: "Z" or "±HH:MM")
+ *             → parsed component-by-component with an explicit UTC round-trip, offset
+ *             subtracted manually.
+ * Anything else — including invalid calendar values like "2024-02-31", which JS would
+ * silently normalize to March 2 — returns null. Callers must treat null as "unknown"
+ * (comparators: +Infinity so invalid sorts last; display: empty string).
+ *
+ * @param s - Raw datetime string from KOReader metadata or a KOHL marker
+ * @returns A Date, or null when missing/malformed/invalid-calendar
+ */
+export function parseKoReaderDatetime(s: string | undefined): Date | null {
+  if (!s) return null;
+  const raw = s.trim();
+  if (raw === "") return null;
+
+  // 1) Native form: "YYYY-MM-DD HH:MM:SS(.sss)?" — local time.
+  const native = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(raw);
+  if (native) {
+    const [, y, mo, d, h, mi, sec, frac] = native;
+    const year = Number(y);
+    const month = Number(mo);
+    const day = Number(d);
+    const hour = Number(h);
+    const minute = Number(mi);
+    const second = Number(sec);
+    const ms = frac ? Number(frac.padEnd(3, "0")) : 0;
+    // Cheap range pre-check (round-trip below catches the rest, e.g. Feb 31).
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      return null;
+    }
+    const date = new Date(year, month - 1, day, hour, minute, second, ms);
+    // Calendar round-trip: reject values JS normalized (2024-02-31 → March 2).
+    if (
+      date.getFullYear() !== year ||
+      date.getMonth() !== month - 1 ||
+      date.getDate() !== day ||
+      date.getHours() !== hour ||
+      date.getMinutes() !== minute ||
+      date.getSeconds() !== second ||
+      date.getMilliseconds() !== ms
+    ) {
+      return null;
+    }
+    return date;
+  }
+
+  // 2) ISO 8601 with date AND time and a zone ("Z" or "±HH:MM" / "±HHMM").
+  // Parsed component-by-component with an explicit UTC round-trip: Date.parse alone
+  // would silently normalize invalid calendar values (2024-04-31 → May 1).
+  const iso =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(?:Z|([+-])(\d{2}):?(\d{2}))$/.exec(
+      raw,
+    );
+  if (iso) {
+    const [, y, mo, d, h, mi, sec, frac, offSign, offH, offM] = iso;
+    const year = Number(y);
+    const month = Number(mo);
+    const day = Number(d);
+    const hour = Number(h);
+    const minute = Number(mi);
+    const second = Number(sec);
+    const ms = frac ? Number(frac.padEnd(3, "0")) : 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      return null;
+    }
+    let offsetMs = 0;
+    if (offSign) {
+      const oh = Number(offH);
+      const om = Number(offM);
+      if (oh > 23 || om > 59) return null;
+      offsetMs = (oh * 60 + om) * 60_000 * (offSign === "-" ? -1 : 1);
+    }
+    const asUtc = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+    if (
+      asUtc.getUTCFullYear() !== year ||
+      asUtc.getUTCMonth() !== month - 1 ||
+      asUtc.getUTCDate() !== day ||
+      asUtc.getUTCHours() !== hour ||
+      asUtc.getUTCMinutes() !== minute ||
+      asUtc.getUTCSeconds() !== second ||
+      asUtc.getUTCMilliseconds() !== ms
+    ) {
+      return null;
+    }
+    return new Date(asUtc.getTime() - offsetMs);
+  }
+
+  // 3) Not a recognized KOReader format — strict rejection.
+  return null;
+}
+
+/**
+ * Formats a KOReader datetime string using the generic mask formatter, but only after
+ * strict parsing succeeds (plan v3 §4). Guarantees that displayed annotation dates and
+ * datetime-mode sorting agree: values the comparator rejects render as empty instead of
+ * being interpreted by a different (engine-dependent) parser.
+ * Generic `formatDate` remains available for arbitrary strings (e.g. the dateFormat
+ * template filter) and is intentionally untouched.
+ *
+ * @param value - Raw KOReader datetime string
+ * @param format - Optional mask (see formatDate)
+ * @returns Formatted date, or "" when the value is not a valid KOReader datetime
+ */
+export function formatKoReaderDatetime(
+  value: string | undefined,
+  format?: "locale" | "daily-note" | string,
+): string {
+  const parsed = parseKoReaderDatetime(value);
+  return parsed ? formatDate(parsed, format) : "";
+}
+
 function _coerceToDate(input: string | number | Date): Date {
   if (input instanceof Date) return input;
   if (typeof input === "number") return new Date(input);
-  return new Date(input);
+  // Prefer the strict KOReader parser for recognized formats: the native
+  // "YYYY-MM-DD HH:MM:SS" form is implementation-defined under `new Date` and returns
+  // Invalid Date on WebKit/iOS. Unrecognized strings keep legacy `new Date` behavior
+  // so the generic `formatDate`/`dateFormat` filter contract is unchanged (plan v3 §4).
+  return parseKoReaderDatetime(input) ?? new Date(input);
 }
 
 interface DateFormatOutcome {
@@ -85,7 +204,10 @@ function formatDateCore(
 ): DateFormatOutcome {
   const date = _coerceToDate(dateInput);
   if (Number.isNaN(date.getTime())) {
-    return { value: "", error: { kind: "DateParseError", input: String(dateInput) } };
+    return {
+      value: "",
+      error: { kind: "DateParseError", input: String(dateInput) },
+    };
   }
 
   if (!format) {

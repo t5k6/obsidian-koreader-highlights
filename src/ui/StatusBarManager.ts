@@ -10,11 +10,13 @@ import { runAsyncOnElement } from "src/ui/utils/actionUtils";
 /**
  * Manages the status bar item to refresh the current KOReader note.
  * The item is only visible when the active file is a tracked KOReader note.
- * Uses IndexCoordinator's synchronous in-memory path mirror for fast checks.
+ * Uses IndexCoordinator's synchronous in-memory path mirror for fast checks,
+ * and re-evaluates visibility when that mirror changes.
  */
 
 export class StatusBarManager extends Component {
   private statusBarItem!: HTMLElement;
+  private refreshing = false;
 
   constructor(
     private readonly app: App,
@@ -33,8 +35,23 @@ export class StatusBarManager extends Component {
     this.statusBarItem.ariaLabel = "Refresh KOReader highlights for this note";
     this.statusBarItem.style.display = "none"; // hidden by default
 
+    // Keyboard operability (the item is a plain div otherwise)
+    this.statusBarItem.setAttribute("role", "button");
+    this.statusBarItem.tabIndex = 0;
+    this.registerDomEvent(this.statusBarItem, "keydown", (evt: KeyboardEvent) => {
+      if (evt.key === "Enter" || evt.key === " ") {
+        evt.preventDefault();
+        void this.handleStatusBarClick();
+      }
+    });
+
     this.registerDomEvent(this.statusBarItem, "click", () => this.handleStatusBarClick());
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.updateVisibility()));
+
+    // Re-evaluate visibility when the tracked-paths mirror changes
+    // (imports, deletions, renames can add/remove the active file).
+    const unsubscribe = this.localIndex.onTrackedPathsChanged(() => this.updateVisibility());
+    this.register(() => unsubscribe());
 
     // Initial state
     this.updateVisibility();
@@ -60,28 +77,40 @@ export class StatusBarManager extends Component {
   }
 
   private async handleStatusBarClick(): Promise<void> {
+    if (this.refreshing) return; // reentrancy guard
     const file = this.app.workspace.getActiveFile();
     if (!file) return;
 
+    this.refreshing = true;
     let resultMessage = "";
-    await runAsyncOnElement(
-      this.statusBarItem,
-      async () => {
-        const res = await notifyOnError(this.commandManager.executeRefreshCurrentNote(file), {
-          message: () => "Refresh failed. See console for details.",
-        });
-        if (isErr(res)) return;
-        const changed = !!res.value?.changed;
-        resultMessage = changed
-          ? "KOReader highlights refreshed for this book."
-          : "No new highlights found for this book.";
-      },
-      {
-        inProgress: "Refreshing…",
-        original: "Refresh KOReader highlights for this note",
-      },
-    );
+    try {
+      await runAsyncOnElement(
+        this.statusBarItem,
+        async () => {
+          try {
+            const res = await notifyOnError(this.commandManager.executeRefreshCurrentNote(file), {
+              message: () => "Refresh failed. See console for details.",
+            });
+            if (isErr(res)) return;
+            const changed = !!res.value?.changed;
+            resultMessage = changed
+              ? "KOReader highlights refreshed for this book."
+              : "No new highlights found for this book.";
+          } catch (err) {
+            // notifyOnError only handles rejected Result promises, not throws
+            console.error("Refresh failed:", err);
+            new Notice("Refresh failed unexpectedly.", 5000);
+          }
+        },
+        {
+          inProgress: "Refreshing…",
+          original: "Refresh KOReader highlights for this note",
+        },
+      );
 
-    if (resultMessage) new Notice(resultMessage, 5000);
+      if (resultMessage) new Notice(resultMessage, 5000);
+    } finally {
+      this.refreshing = false;
+    }
   }
 }

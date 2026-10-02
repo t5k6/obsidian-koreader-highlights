@@ -8,7 +8,7 @@ import {
   isPotentialMatch,
   sortDuplicateMatches,
 } from "src/lib/duplicatesCore";
-import { buildBookKey, getStrongIdentifiers, isUniqueMd5 } from "src/lib/metadata/identity";
+import { buildBookKey, isUniqueMd5 } from "src/lib/metadata/identity";
 import { isTFile, isTFolder } from "src/lib/obsidian/typeguards";
 import { extractHighlightsAuto } from "src/lib/parsing/highlightExtractor";
 import { Pathing } from "src/lib/pathing";
@@ -70,32 +70,7 @@ export class DuplicateFinder implements SettingsObserver {
       }
     }
 
-    // Priority 2: Strong identifiers from KOReader metadata
-    //
-    // NOTE: This strategy currently cannot produce candidates because the
-    // KOReader stats DB does not store external identifiers (ISBN, UUID, etc.).
-    // Identifiers live in the per-book Lua metadata files, not in SQLite.
-    // See statisticsCore.queryBooksByIdentifiers for the full explanation.
-    // This strategy will gracefully fall through to MD5 / index / scan.
-    const strongIds = getStrongIdentifiers(luaMetadata.docProps);
-    if (strongIds.length > 0) {
-      this.log.debug(
-        `Strong identifiers present (${strongIds.map((id) => id.scheme).join(", ")}) ` +
-          `but stats DB identifier lookup is unavailable. Falling through.`,
-      );
-      const candidates = await this._findViaStrongIdentifiers(strongIds);
-      if (candidates.length > 0) {
-        const match = await this._findAndAnalyzeBest(candidates, luaMetadata);
-        if (match) {
-          this.log.info(
-            `Found duplicate match via strong identifiers (${strongIds.map((id) => id.scheme).join(", ")}): ${match.file.path}`,
-          );
-          return { match, confidence: "full" };
-        }
-      }
-    }
-
-    // Priority 3: Unique MD5 from KOReader stats
+    // Priority 2: Unique MD5 from KOReader stats
     const md5 = luaMetadata.md5 ?? luaMetadata.statistics?.book.md5;
     if (md5 && (await this._isMd5UniqueInStats(md5))) {
       const candidates = await this._findViaUniqueMd5(md5);
@@ -340,46 +315,6 @@ export class DuplicateFinder implements SettingsObserver {
       `Pre-scan complete. Found potential duplicates for ${results.size} unique books.`,
     );
     return results;
-  }
-
-  /**
-   * Find existing notes that match strong identifiers from KOReader stats DB.
-   * This queries the KOReader database for books with matching identifiers,
-   * then finds existing notes that correspond to those books.
-   */
-  private async _findViaStrongIdentifiers(
-    strongIds: import("src/lib/metadata/identity").ParsedIdentifier[],
-  ): Promise<TFile[]> {
-    try {
-      // Filter to only identifiers with valid schemes
-      const validIds = strongIds.filter((id) => id.scheme != null);
-      if (validIds.length === 0) return [];
-
-      // Query KOReader stats DB for books with matching identifiers
-      // Always returns empty — see statisticsCore.queryBooksByIdentifiers doc.
-      // This is a known limitation: KOReader stores identifiers in Lua metadata
-      // files, not in the statistics SQLite database.
-      const statsBooks = await this.deviceService.queryBooksByIdentifiers(
-        validIds as { scheme: string; value: string }[],
-      );
-      if (statsBooks.length === 0) return [];
-
-      // For each matching book, find existing notes via their MD5 or other keys
-      const candidates: TFile[] = [];
-      for (const book of statsBooks) {
-        // Try to find notes by MD5 first
-        if (book.md5) {
-          const md5Candidates = await this._findViaUniqueMd5(book.md5);
-          candidates.push(...md5Candidates);
-        }
-        // Could also try by title/author if needed, but MD5 should be sufficient
-      }
-
-      return candidates;
-    } catch (e) {
-      this.log.warn("Failed to find via strong identifiers", e);
-      return [];
-    }
   }
 
   /**

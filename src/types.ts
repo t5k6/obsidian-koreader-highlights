@@ -166,6 +166,14 @@ export interface KoreaderTemplateSettings {
 // Comment style for tracking imported highlights
 export type CommentStyle = "html" | "md" | "none";
 
+/**
+ * Order in which highlights appear within each chapter section of an imported note (issue #36).
+ * - "page": book/content order (default; historical behavior).
+ * - "datetime": creation order within each chapter (chapters stay grouped and are ordered
+ *   by their earliest highlight; note-wide order remains chapter-sectioned).
+ */
+export type HighlightSortOrder = "page" | "datetime";
+
 // Main Plugin Settings Interface
 export interface KoreaderHighlightImporterSettings {
   koreaderScanPath: string;
@@ -189,6 +197,11 @@ export interface KoreaderHighlightImporterSettings {
   mergeOverlappingHighlights: boolean;
   template: KoreaderTemplateSettings;
   commentStyle: CommentStyle;
+  /**
+   * How highlights are ordered within chapter sections of imported notes.
+   * @default "page"
+   */
+  highlightSortOrder: HighlightSortOrder;
   backupRetentionDays: number;
   maxBackupsPerNote: number;
   lastDeviceTimestamp?: string;

@@ -32,6 +32,29 @@ export interface ImportWarning {
   message: string;
 }
 
+/**
+ * Accumulates `ImportWarning`s with a fluent API and yields them as an optional
+ * array. Callers build up warnings on the value type instead of hand-rolling
+ * push/string-match logic at every call site.
+ */
+export class Warnings {
+  private items: ImportWarning[] = [];
+
+  add(code: WarningCode, message: string): this {
+    this.items.push({ code, message });
+    return this;
+  }
+
+  addAll(warnings: readonly ImportWarning[]): this {
+    for (const warning of warnings) this.items.push(warning);
+    return this;
+  }
+
+  toResult(): ImportWarning[] | undefined {
+    return this.items.length > 0 ? this.items : undefined;
+  }
+}
+
 export interface ImportContext {
   metadataPath: string;
   sdrPath: string;

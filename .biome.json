@@ -23,10 +23,12 @@
       "**/*.json",
       "**/*.jsonc",
       "**/*.css",
-      "**/*.md"
+      "**/*.md",
+      "!src/binaries",
+      "!main.js"
     ],
     "maxSize": 200000,
-    "ignoreUnknown": false
+    "ignoreUnknown": true
   },
   "formatter": {
     "enabled": true,
@@ -97,11 +99,7 @@
   },
   "overrides": [
     {
-      "includes": [
-        "tests/**",
-        "**/*.test.ts",
-        "**/*.spec.ts"
-      ],
+      "includes": ["tests/**", "**/*.test.ts", "**/*.spec.ts"],
       "linter": {
         "rules": {
           "suspicious": {
@@ -114,6 +112,16 @@
           },
           "style": {
             "noNonNullAssertion": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["esbuild.config.mjs", "scripts/**/*.mjs"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": "off"
           }
         }
       }

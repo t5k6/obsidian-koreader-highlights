@@ -1,521 +1,448 @@
-import { posix as posixPath } from "node:path";
-import { type App, parseYaml, stringifyYaml, TFile, TFolder } from "obsidian";
+import { parseYaml, stringifyYaml, type TFile } from "obsidian";
 import { DIContainer } from "src/core/DIContainer";
 import { registerServices } from "src/core/registerServices";
-import { DEFAULT_SETTINGS } from "src/core/settingsSchema";
-import { APP_TOKEN, PLUGIN_TOKEN, VAULT_TOKEN } from "src/core/tokens";
+import {
+  APP_TOKEN,
+  INTERACTION_SERVICE_TOKEN,
+  PLUGIN_TOKEN,
+  SETTINGS_TOKEN,
+  VAULT_TOKEN,
+} from "src/core/tokens";
 import { CacheManager } from "src/lib/cache";
-import type { ConcurrentDatabase } from "src/lib/concurrency";
-import { err, ok } from "src/lib/core/result";
-import { toVaultPath as toVaultPathUtil } from "src/lib/pathing";
-import { CapabilityManager } from "src/services/CapabilityManager";
-import { CommandManager } from "src/services/command/CommandManager";
+import type { Logger } from "src/lib/core/Logger";
+import { DEFAULT_SETTINGS } from "src/lib/core/settingsSchema";
+import { Pathing } from "src/lib/pathing";
 import { DeviceService } from "src/services/device/DeviceService";
 import { FileSystemService } from "src/services/FileSystemService";
-import { ImportService } from "src/services/import/ImportService";
+import type { ExecutorIO } from "src/services/import/types";
+import type { InteractionService } from "src/services/interaction/InteractionService";
 import { LoggingService } from "src/services/LoggingService";
-import { FrontmatterService } from "src/services/parsing/FrontmatterService";
 import { TemplateManager } from "src/services/parsing/TemplateManager";
 import { SqlJsManager } from "src/services/SqlJsManager";
-import { PromptService } from "src/services/ui/PromptService";
-import { DuplicateFinder } from "src/services/vault/DuplicateFinder";
-import { IndexCoordinator } from "src/services/vault/index/IndexCoordinator";
 import { IndexDatabase } from "src/services/vault/index/IndexDatabase";
 import { MergeHandler } from "src/services/vault/MergeHandler";
 import { NotePersistenceService } from "src/services/vault/NotePersistenceService";
 import type { KoreaderHighlightImporterSettings } from "src/types";
-import { type Mock, vi } from "vitest";
+import { expect, vi } from "vitest";
 
-type MockPlugin = {
-	app: App;
-	manifest: { id: string };
-	registerEvent: Mock;
-	settings: KoreaderHighlightImporterSettings;
-	addSettingTab: Mock;
-	addCommand: Mock;
-	loadData: Mock;
-	saveData: Mock;
-};
+// =============================================================================
+// TEST ASSERTIONS - Fluent API for common test assertions
+// =============================================================================
 
-export class TestHarness {
-	public di!: DIContainer;
-	public app!: ReturnType<typeof this.createAppMock>;
-	public vault!: ReturnType<typeof this.createVaultMock>;
-	public fs!: ReturnType<typeof this.createFsMock>;
-	public plugin!: MockPlugin;
-	public logging!: ReturnType<typeof this.createLoggerMock>;
-	public cacheManager!: ReturnType<typeof this.createCacheManagerMock>;
-	public sqlJsManager!: ReturnType<typeof this.createSqlJsManagerMock>;
-	public capabilities!: ReturnType<typeof this.createCapabilitiesMock>;
-	public indexDb!: ReturnType<typeof this.createIndexDatabaseMock>;
-	public device!: ReturnType<typeof this.createDeviceServiceMock>;
-	public templateManager!: ReturnType<typeof this.createTemplateManagerMock>;
+/**
+ * Fluent assertion API for test harness.
+ * Provides chainable, readable assertions for common test scenarios.
+ *
+ * @example
+ * harness.assert()
+ *   .fileExists("note.md")
+ *   .frontmatterMatches("note.md", { title: "Book" })
+ *   .fileContains("note.md", "highlight text")
+ *   .noErrors();
+ */
+export class TestAssertions {
+  constructor(private harness: TestHarness) {}
 
-	// Service properties
-	public fmService!: FrontmatterService;
-	public notePersistence!: NotePersistenceService;
-	public indexCoordinator!: IndexCoordinator;
-	public duplicateFinder!: DuplicateFinder;
-	public mergeHandler!: MergeHandler;
-	public importService!: ImportService;
-	public commandManager!: CommandManager;
+  // --- File Existence ---
 
-	private vaultFiles = new Map<string, string>();
-	private fileStats = new Map<string, { mtime: number; size: number }>();
-	private settings: KoreaderHighlightImporterSettings = { ...DEFAULT_SETTINGS };
-	private mockDb!: ReturnType<typeof this.createMockDbObject>;
+  /** Assert that a file exists in the vault */
+  fileExists(path: string): this {
+    const normPath = Pathing.toVaultPath(path);
+    const exists = this.harness.vaultMock.files.has(normPath);
+    expect(exists, `Expected file "${path}" to exist in vault`).toBe(true);
+    return this;
+  }
 
-	constructor() {
-		this.reset();
-	}
+  /** Assert that a file does NOT exist in the vault */
+  fileNotExists(path: string): this {
+    const normPath = Pathing.toVaultPath(path);
+    const exists = this.harness.vaultMock.files.has(normPath);
+    expect(exists, `Expected file "${path}" to NOT exist in vault`).toBe(false);
+    return this;
+  }
 
-	public reset(): void {
-		this.vaultFiles.clear();
-		this.fileStats.clear();
-		this.settings = { ...DEFAULT_SETTINGS };
-		this.vault = this.createVaultMock();
-		this.app = this.createAppMock();
-		this.plugin = this.createPluginMock();
-		this.logging = this.createLoggerMock();
-		this.fs = this.createFsMock();
-		this.cacheManager = this.createCacheManagerMock();
-		this.mockDb = this.createMockDbObject();
-		this.sqlJsManager = this.createSqlJsManagerMock();
-		this.capabilities = this.createCapabilitiesMock();
-		this.indexDb = this.createIndexDatabaseMock();
-		this.device = this.createDeviceServiceMock();
-		this.templateManager = this.createTemplateManagerMock();
-		this.di = new DIContainer(this.logging);
+  // --- File Content ---
 
-		this.registerDependencies();
-		this.resolveAllServices();
-	}
+  /** Assert that a file contains specific text */
+  fileContains(path: string, text: string): this {
+    const content = this.harness.expectFileContent(path);
+    expect(content, `Expected file "${path}" to contain "${text}"`).toContain(text);
+    return this;
+  }
 
-	private registerDependencies(): void {
-		this.di.registerValue(APP_TOKEN, this.app);
-		this.di.registerValue(VAULT_TOKEN, this.vault);
-		this.di.registerValue(PLUGIN_TOKEN, this.plugin as any);
-		this.di.registerValue(LoggingService, this.logging);
-		this.di.registerValue(FileSystemService, this.fs);
-		this.di.registerValue(DeviceService, this.device as any);
-		this.di.registerValue(CacheManager, this.cacheManager);
-		this.di.registerValue(SqlJsManager, this.sqlJsManager);
-		this.di.registerValue(CapabilityManager, this.capabilities);
-		this.di.registerValue(IndexDatabase, this.indexDb as any);
-		this.di.registerValue(TemplateManager, this.templateManager as any);
+  /** Assert that a file does NOT contain specific text */
+  fileNotContains(path: string, text: string): this {
+    const content = this.harness.expectFileContent(path);
+    expect(content, `Expected file "${path}" to NOT contain "${text}"`).not.toContain(text);
+    return this;
+  }
 
-		registerServices(this.di, this.plugin as any, this.app);
-	}
+  /** Assert that file content matches exactly */
+  fileContentEquals(path: string, expected: string): this {
+    const content = this.harness.expectFileContent(path);
+    expect(content).toBe(expected);
+    return this;
+  }
 
-	private resolveAllServices(): void {
-		this.fmService = this.di.resolve(FrontmatterService);
-		this.notePersistence = this.di.resolve(NotePersistenceService);
-		this.indexCoordinator = this.di.resolve(IndexCoordinator);
-		this.duplicateFinder = this.di.resolve(DuplicateFinder);
-		this.mergeHandler = this.di.resolve(MergeHandler);
-		this.importService = this.di.resolve(ImportService);
-		this.commandManager = this.di.resolve(CommandManager);
-	}
+  // --- Frontmatter Assertions ---
 
-	public withFile(
-		path: string,
-		content: string,
-		stats?: Partial<{ mtime: number; size: number }>,
-	): this {
-		const normPath = toVaultPathUtil(path);
-		this.vaultFiles.set(normPath, content);
+  /** Assert that a file has frontmatter */
+  hasFrontmatter(path: string): this {
+    const content = this.harness.expectFileContent(path);
+    const match = content.match(/^---\n([\s\S]+?)\n---/);
+    expect(match, `Expected file "${path}" to have frontmatter`).toBeTruthy();
+    return this;
+  }
 
-		const defaultStats = { mtime: Date.now(), size: content.length };
-		// Merge provided stats over defaults
-		this.fileStats.set(normPath, { ...defaultStats, ...stats });
+  /** Assert that a file has a specific frontmatter key */
+  frontmatterHasKey(path: string, key: string): this {
+    const fm = this.harness.expectFrontmatter(path);
+    expect(fm, `Expected frontmatter in "${path}" to have key "${key}"`).toHaveProperty(key);
+    return this;
+  }
 
-		return this;
-	}
+  /** Assert that frontmatter matches expected values (partial match) */
+  frontmatterMatches(path: string, expected: Record<string, any>): this {
+    const fm = this.harness.expectFrontmatter(path);
+    expect(fm).toMatchObject(expected);
+    return this;
+  }
 
-	public withFrontmatter(
-		path: string,
-		fm: Record<string, any>,
-		body = "",
-	): this {
-		const yaml = stringifyYaml(fm);
-		return this.withFile(path, `---\n${yaml}---\n\n${body}`);
-	}
+  /** Assert that frontmatter equals expected values (exact match) */
+  frontmatterEquals(path: string, expected: Record<string, any>): this {
+    const fm = this.harness.expectFrontmatter(path);
+    expect(fm).toEqual(expected);
+    return this;
+  }
 
-	public withSdrFile(
-		sdrRelativePath: string,
-		luaContent: string,
-		bookContent?: string,
-	): this {
-		this.device.addSdrFile(sdrRelativePath, luaContent);
-		if (bookContent !== undefined) {
-			this.withFile(sdrRelativePath, bookContent);
-		}
-		return this;
-	}
+  /** Assert that a frontmatter field has a specific value */
+  frontmatterFieldEquals(path: string, key: string, value: any): this {
+    const fm = this.harness.expectFrontmatter(path);
+    expect(
+      fm[key],
+      `Expected frontmatter["${key}"] in "${path}" to equal ${JSON.stringify(value)}`,
+    ).toEqual(value);
+    return this;
+  }
 
-	public withSettings(
-		partial: Partial<KoreaderHighlightImporterSettings>,
-	): this {
-		Object.assign(this.settings, partial);
-		this.di.notifySettingsChanged(this.settings, this.settings);
-		return this;
-	}
+  // --- Snapshot Assertions ---
 
-	public buildService<T>(
-		ctor: new (...args: any[]) => T,
-		overrides?: Record<string, any>,
-	): T {
-		const testContainer = new DIContainer(this.logging);
-		testContainer.registerValue(APP_TOKEN, this.app);
-		testContainer.registerValue(VAULT_TOKEN, this.vault);
-		testContainer.registerValue(PLUGIN_TOKEN, this.plugin as any);
-		testContainer.registerValue(LoggingService, this.logging);
-		testContainer.registerValue(FileSystemService, this.fs);
-		testContainer.registerValue(DeviceService, this.device as any);
-		testContainer.registerValue(CacheManager, this.cacheManager);
-		testContainer.registerValue(SqlJsManager, this.sqlJsManager);
-		testContainer.registerValue(CapabilityManager, this.capabilities);
-		testContainer.registerValue(IndexDatabase, this.indexDb as any);
-		testContainer.registerValue(TemplateManager, this.templateManager as any);
-		registerServices(testContainer, this.plugin as any, this.app);
+  /** Assert that a snapshot was created for a UID */
+  snapshotExists(uid: string): this {
+    const path = this.harness.fsMock.joinPluginDataPath(`snapshots/${uid}.md`);
+    return this.fileExists(path);
+  }
 
-		if (overrides) {
-			if (overrides.promptService) {
-				testContainer.registerValue(PromptService, overrides.promptService);
-			}
-		}
+  /** Assert that a snapshot was NOT created for a UID */
+  snapshotNotExists(uid: string): this {
+    const path = this.harness.fsMock.joinPluginDataPath(`snapshots/${uid}.md`);
+    return this.fileNotExists(path);
+  }
 
-		return testContainer.resolve(ctor);
-	}
+  // --- Mock Call Assertions ---
 
-	public setIndexDbState(
-		state: "persistent" | "in_memory" | "unavailable",
-	): void {
-		(this.indexDb as any).__setState(state);
-	}
+  /** Assert that no error logs were recorded */
+  noErrors(): this {
+    // Check if loggingMock has __getCalls (from enhanced logger)
+    const getCalls = (this.harness.loggingMock as any).__getCalls;
+    if (getCalls) {
+      const errorCalls = getCalls().filter((c: any) => c.level === "error");
+      expect(errorCalls, "Expected no error logs").toHaveLength(0);
+    }
+    return this;
+  }
 
-	public createFile(path: string): TFile {
-		const normPath = toVaultPathUtil(path);
-		if (!this.vaultFiles.has(normPath)) {
-			this.withFile(normPath, "");
-		}
-		const stat = this.fileStats.get(normPath)!;
-		const name = posixPath.basename(normPath);
-		const ext = posixPath.extname(normPath).slice(1);
+  /** Assert that a specific error was logged */
+  hasError(pattern: string): this {
+    const getCalls = (this.harness.loggingMock as any).__getCalls;
+    if (getCalls) {
+      const hasMatch = getCalls().some(
+        (c: any) => c.level === "error" && c.message.includes(pattern),
+      );
+      expect(hasMatch, `Expected error log containing "${pattern}"`).toBe(true);
+    }
+    return this;
+  }
 
-		const file = new TFile();
-		file.path = normPath;
-		Object.assign(file, {
-			name,
-			basename: posixPath.basename(normPath, `.${ext}`),
-			extension: ext,
-			stat: { ...stat },
-			vault: this.vault,
-		});
-		return file;
-	}
+  // --- Vault Mock Assertions ---
 
-	public externallyModifyFile(path: string, newContent?: string): void {
-		const normPath = toVaultPathUtil(path);
-		if (newContent !== undefined) {
-			this.vaultFiles.set(normPath, newContent);
-		} else if (!this.vaultFiles.has(normPath)) {
-			this.vaultFiles.set(normPath, "");
-		}
-		const finalContent = this.vaultFiles.get(normPath)!;
-		const oldStat = this.fileStats.get(normPath) ?? {
-			mtime: Date.now() - 1000,
-			size: 0,
-		};
-		this.fileStats.set(normPath, {
-			mtime: oldStat.mtime + 1,
-			size: finalContent.length,
-		});
-	}
+  /** Assert that vault.create was called */
+  vaultCreateCalled(): this {
+    expect(this.harness.vaultMock.mock.create).toHaveBeenCalled();
+    return this;
+  }
 
-	public expectFileContent(path: string): string {
-		const content = this.vaultFiles.get(toVaultPathUtil(path));
-		expect(
-			content,
-			`File "${path}" was not found in the harness vault.`,
-		).toBeDefined();
-		return content!;
-	}
+  /** Assert that vault.modify was called */
+  vaultModifyCalled(): this {
+    expect(this.harness.vaultMock.mock.modify).toHaveBeenCalled();
+    return this;
+  }
 
-	public expectFrontmatter(path: string): Record<string, any> {
-		const content = this.expectFileContent(path);
-		const match = content.match(/^---\n([\s\S]+?)\n---/);
-		expect(match, `File "${path}" does not contain frontmatter.`).toBeTruthy();
-		return parseYaml(match![1]) ?? {};
-	}
+  /** Assert that vault.modify was NOT called */
+  vaultModifyNotCalled(): this {
+    expect(this.harness.vaultMock.mock.modify).not.toHaveBeenCalled();
+    return this;
+  }
 
-	private createVaultMock() {
-		return {
-			read: vi.fn(async (file: TFile) => this.vaultFiles.get(file.path) ?? ""),
-			modify: vi.fn(async (file: TFile, content: string) => {
-				const path = toVaultPathUtil(file.path);
-				this.vaultFiles.set(path, content);
-				this.fileStats.get(path)!.mtime = Date.now();
-			}),
-			getAbstractFileByPath: vi.fn((p: string) => {
-				const path = toVaultPathUtil(p);
-				if (this.vaultFiles.has(path)) return this.createFile(path);
-				const isFolder = Array.from(this.vaultFiles.keys()).some((key) =>
-					key.startsWith(`${path}/`),
-				);
-				if (isFolder) {
-					const folder = new TFolder();
-					folder.path = path;
-					return folder;
-				}
-				return null;
-			}),
-			getRoot: vi.fn(() => {
-				const folder = new TFolder();
-				folder.path = "";
-				return folder;
-			}),
-			on: vi.fn(() => ({ off: vi.fn() })),
-			configDir: ".obsidian",
-			adapter: {
-				exists: vi.fn(async (p: string) => this.vaultFiles.has(p)),
-				write: vi.fn(),
-				remove: vi.fn(),
-				rename: vi.fn(),
-				list: vi.fn(async () => ({ files: [], folders: [] })),
-				append: vi.fn(),
-			},
-		} as any;
-	}
+  // --- Collection Assertions ---
 
-	private createAppMock() {
-		return {
-			vault: this.vault,
-			metadataCache: {
-				getFileCache: vi.fn((file: TFile) => {
-					const content = this.vaultFiles.get(file.path);
-					if (!content) return null;
-					const match = content.match(/^---\n([\s\S]+?)\n---/);
-					if (!match) return null;
-					return { frontmatter: parseYaml(match![1]) ?? {} };
-				}),
-				on: vi.fn(() => ({ off: vi.fn() })),
-			},
-			workspace: { on: vi.fn(() => ({ off: vi.fn() })) },
-			fileManager: {
-				processFrontMatter: vi.fn(async (file, cb) => {
-					const content = await this.vault.read(file);
-					const doc = this.fmService.parseContent(content);
-					cb(doc.frontmatter);
-					const newContent = this.fmService.reconstructFileContent(
-						doc.frontmatter,
-						doc.body,
-					);
-					await this.vault.modify(file, newContent);
-				}),
-			},
-		} as any as App;
-	}
+  /** Assert that multiple files exist */
+  filesExist(...paths: string[]): this {
+    for (const path of paths) {
+      this.fileExists(path);
+    }
+    return this;
+  }
 
-	private createPluginMock(): MockPlugin {
-		return {
-			app: this.app,
-			manifest: { id: "obsidian-koreader-highlights" },
-			settings: this.settings,
-			registerEvent: vi.fn(),
-			addSettingTab: vi.fn(),
-			addCommand: vi.fn(),
-			loadData: vi.fn(),
-			saveData: vi.fn(),
-		};
-	}
+  /** Assert that multiple files do NOT exist */
+  filesNotExist(...paths: string[]): this {
+    for (const path of paths) {
+      this.fileNotExists(path);
+    }
+    return this;
+  }
 
-	private createFsMock() {
-		const fsMock = {
-			getPluginDataDir: vi.fn(() =>
-				toVaultPathUtil(`.obsidian/plugins/${this.plugin.manifest.id}`),
-			),
-			joinPluginDataPath: vi.fn((...segments: string[]) =>
-				toVaultPathUtil(posixPath.join(fsMock.getPluginDataDir(), ...segments)),
-			),
-			joinVaultPath: vi.fn((...s: string[]) =>
-				toVaultPathUtil(posixPath.join(...s)),
-			),
-			ensureVaultFolder: vi.fn(async (_p: string) => ok(undefined)),
-			vaultExists: vi.fn(async (p: string) =>
-				ok(this.vaultFiles.has(toVaultPathUtil(p))),
-			),
-			writeVaultTextAtomic: vi.fn(async (p: string, c: string) => {
-				this.withFile(p, c);
-				return ok(undefined);
-			}),
-			readVaultText: vi.fn(async (p: string) => {
-				const path = toVaultPathUtil(p);
-				const content = this.vaultFiles.get(path);
-				return content !== undefined
-					? ok(content)
-					: err({ kind: "NotFound", path });
-			}),
-			removeVaultPath: vi.fn(async (p: string) => {
-				const path = toVaultPathUtil(p);
-				this.vaultFiles.delete(path);
-				this.fileStats.delete(path);
-				return ok(undefined);
-			}),
-			renameVaultPathAtomic: vi.fn(async (from: string, to: string) => {
-				const fromPath = toVaultPathUtil(from);
-				const toPath = toVaultPathUtil(to);
-				if (this.vaultFiles.has(fromPath)) {
-					this.vaultFiles.set(toPath, this.vaultFiles.get(fromPath)!);
-					this.vaultFiles.delete(fromPath);
-				}
-				if (this.fileStats.has(fromPath)) {
-					this.fileStats.set(toPath, this.fileStats.get(fromPath)!);
-					this.fileStats.delete(fromPath);
-				}
-				return ok(undefined);
-			}),
-			getFilesInFolder: vi.fn(async (folder: string | TFolder) => {
-				const rootPath =
-					(typeof folder === "string" ? folder : folder.path) || "";
-				const files = Array.from(this.vaultFiles.keys())
-					.filter(
-						(p) =>
-							p.startsWith(rootPath ? `${rootPath}/` : "") && p !== rootPath,
-					)
-					.map((p) => this.createFile(p));
-				return { files, aborted: false };
-			}),
-			readVaultTextWithRetry: vi.fn((f: TFile) => fsMock.readVaultText(f.path)),
-			modifyVaultFileWithRetry: vi.fn((f: TFile, c: string) => {
-				this.withFile(f.path, c);
-				return ok(undefined);
-			}),
-			writeProbe: vi.fn(async (_path: string) => true),
-			ensureParentDirectory: vi.fn(async (_p: string) => ok(undefined)),
-		};
-		return fsMock as any;
-	}
+  // --- Advanced Assertions ---
 
-	private createDeviceServiceMock() {
-		const sdrFiles = new Map<string, string>();
-		let scanPath = "/koreader";
-		return {
-			addSdrFile: vi.fn((path: string, content: string) =>
-				sdrFiles.set(path, content),
-			),
-			setScanPath: vi.fn((path: string) => {
-				scanPath = path;
-			}),
-			getActiveScanPath: vi.fn(async () => scanPath),
-			findSdrDirectoriesWithMetadata: vi.fn(async () =>
-				Array.from(sdrFiles.keys()).map((sdrPath) =>
-					posixPath.join(scanPath, sdrPath, "metadata.epub.lua"),
-				),
-			),
-			readMetadataFileContent: vi.fn(async (sdrDir: string) => {
-				const sdrRelativePath = posixPath.relative(scanPath, sdrDir);
-				return sdrFiles.get(sdrRelativePath) ?? null;
-			}),
-			findBookStatistics: vi.fn(async () => null),
-			clearCache: vi.fn(() => sdrFiles.clear()),
-			whenReady: vi.fn().mockResolvedValue(undefined),
-		};
-	}
+  /** Assert that a file count matches */
+  fileCount(expected: number): this {
+    const actual = this.harness.vaultMock.files.size;
+    expect(actual, `Expected ${expected} files in vault, but found ${actual}`).toBe(expected);
+    return this;
+  }
 
-	private createTemplateManagerMock() {
-		return {
-			getCompiledTemplateResult: vi.fn(
-				async () => (data: any) => JSON.stringify(data),
-			),
-			renderAnnotations: vi.fn(() => "RENDERED_ANNOTATIONS"),
-		};
-	}
-
-	private createLoggerMock() {
-		const info = vi.fn();
-		const warn = vi.fn();
-		const error = vi.fn();
-		const scopedLogger = { info, warn, error };
-		const logger = {
-			info,
-			warn,
-			error,
-			scoped: vi.fn(() => scopedLogger),
-			onSettingsChanged: vi.fn(),
-			dispose: vi.fn(),
-			setFileSystem: vi.fn(),
-		};
-		return logger as any;
-	}
-
-	private createCacheManagerMock() {
-		return {
-			createMap: vi.fn(() => new Map<any, any>()),
-			createLru: vi.fn(() => new Map<any, any>()),
-			clear: vi.fn(),
-		} as any;
-	}
-
-	private createMockDbObject() {
-		return {
-			run: vi.fn(),
-			exec: vi.fn(() => []),
-			close: vi.fn(),
-			prepare: vi.fn(() => ({
-				bind: vi.fn(),
-				step: vi.fn(() => false),
-				getAsObject: vi.fn(() => ({})),
-				free: vi.fn(),
-			})),
-			getRowsModified: vi.fn(() => 1),
-		};
-	}
-
-	private createSqlJsManagerMock() {
-		return {
-			openDatabase: vi
-				.fn()
-				.mockResolvedValue(err({ kind: "DbOpenFailed", path: "mock.db" })),
-			createInMemoryDatabase: vi.fn().mockResolvedValue(this.mockDb),
-			applySchema: vi.fn(),
-		} as any;
-	}
-
-	private createCapabilitiesMock() {
-		return { ensure: vi.fn(async () => true), reportOutcome: vi.fn() } as any;
-	}
-
-	private createIndexDatabaseMock() {
-		type DbState = "persistent" | "in_memory" | "unavailable";
-		let state: DbState = "persistent";
-		let concurrentDb: ConcurrentDatabase | null = null;
-
-		return {
-			whenReady: vi.fn().mockResolvedValue(undefined),
-			whenFullyReady: vi.fn().mockResolvedValue(undefined),
-			getConcurrent: vi.fn(() => {
-				if (!concurrentDb) {
-					concurrentDb = {
-						execute: vi.fn(async (cb) => cb(this.mockDb)),
-						writeTx: vi.fn(async (cb) => cb(this.mockDb)),
-					} as any;
-				}
-				return concurrentDb;
-			}),
-			getState: vi.fn(() => state),
-			isReady: vi.fn(() => true),
-			isRebuilding: vi.fn(() => false),
-			flush: vi.fn().mockResolvedValue(undefined),
-			startBackgroundRebuild: vi.fn().mockResolvedValue(undefined),
-			__setState: (s: DbState) => {
-				state = s;
-			},
-			__setConcurrentDatabase: (cdb: ConcurrentDatabase) => {
-				concurrentDb = cdb;
-			},
-		} as any;
-	}
+  /** Custom assertion with a callback */
+  custom(assertionFn: (harness: TestHarness) => void): this {
+    assertionFn(this.harness);
+    return this;
+  }
 }
 
-export const harness = new TestHarness();
+import { createAppMock, type MockApp } from "../doubles/createAppMock";
+import { createCacheManagerMock } from "../doubles/createCacheManagerMock";
+import {
+  createDeviceServiceMock,
+  type MockDeviceService,
+} from "../doubles/createDeviceServiceMock";
+import { createFsMock, type MockFileSystemService } from "../doubles/createFsMock";
+import {
+  createIndexDatabaseMock,
+  type MockIndexDatabase,
+} from "../doubles/createIndexDatabaseMock";
+import { createLoggerMock, type MockLoggingService } from "../doubles/createLoggerMock";
+import { createPluginMock, type MockPlugin } from "../doubles/createPluginMock";
+import { createSqlJsManagerMock, type MockSqlJsManager } from "../doubles/createSqlJsManagerMock";
+import {
+  createTemplateManagerMock,
+  type MockTemplateManager,
+} from "../doubles/createTemplateManagerMock";
+import { createVaultMock, type MockVault } from "../doubles/createVaultMock";
+
+export class TestHarness {
+  public di!: DIContainer;
+
+  // Tracks plugin data files (e.g. snapshots) so fsMock can see what withFile creates.
+  private pluginDataFiles = new Map<string, string>();
+
+  // Mocks and state controllers
+  public settings!: KoreaderHighlightImporterSettings;
+  public vaultMock!: MockVault;
+  public appMock!: MockApp;
+  public pluginMock!: MockPlugin;
+  public loggingMock!: MockLoggingService;
+  public fsMock!: MockFileSystemService;
+  public deviceMock!: MockDeviceService;
+  public templateManagerMock!: MockTemplateManager;
+  public sqlJsManagerMock!: MockSqlJsManager;
+  public indexDbMock!: MockIndexDatabase;
+  public cacheManager!: CacheManager;
+  public interactionService!: InteractionService;
+
+  constructor() {
+    // Lazy init: actual wiring is done on-demand via reset().
+  }
+
+  public async dispose(): Promise<void> {
+    if (this.di) {
+      await this.di.dispose();
+    }
+  }
+
+  public reset(): void {
+    this.settings = { ...DEFAULT_SETTINGS };
+
+    // --- 1. Create all mocks. They are self-contained or depend only on raw state. ---
+    this.loggingMock = createLoggerMock();
+    this.cacheManager = createCacheManagerMock(
+      this.loggingMock.scoped("CacheManager") as unknown as Logger,
+    );
+    this.vaultMock = createVaultMock();
+    this.appMock = createAppMock({
+      vault: this.vaultMock.mock,
+      vaultFiles: this.vaultMock.files,
+    });
+    this.pluginMock = createPluginMock({
+      app: this.appMock,
+      settings: this.settings,
+    });
+    this.pluginDataFiles.clear();
+    this.fsMock = createFsMock({
+      vaultFiles: this.vaultMock.files,
+      pluginDataFiles: this.pluginDataFiles,
+      fileObjects: this.vaultMock.fileObjects,
+      createFileObject: (path) => this.vaultMock.createFileObject(path),
+    });
+
+    this.deviceMock = createDeviceServiceMock();
+    this.templateManagerMock = createTemplateManagerMock();
+    this.sqlJsManagerMock = createSqlJsManagerMock();
+    this.indexDbMock = createIndexDatabaseMock();
+    this.interactionService = {
+      confirm: vi.fn().mockResolvedValue(true),
+      confirmStaleLocation: vi.fn().mockResolvedValue({
+        choice: "merge-stale" as const,
+        applyToAll: false,
+      }),
+      showRestoreBackup: vi.fn().mockResolvedValue(undefined),
+    };
+
+    // --- 2. Create and configure the DI Container ---
+    this.di = new DIContainer(this.loggingMock.scoped("DIContainer") as unknown as Logger);
+    this.registerDependencies();
+  }
+
+  private registerDependencies(): void {
+    // Register foundational values and ALL mocks first.
+    // This ensures that when real services are constructed, they receive the mock dependencies.
+    this.di.registerValue(APP_TOKEN, this.appMock);
+    this.di.registerValue(VAULT_TOKEN, this.vaultMock.mock);
+    this.di.registerValue(PLUGIN_TOKEN, this.pluginMock as any);
+    this.di.registerValue(SETTINGS_TOKEN, this.settings);
+    this.di.registerValue(LoggingService, this.loggingMock);
+    this.di.registerValue(CacheManager, this.cacheManager);
+    this.di.registerValue(FileSystemService, this.fsMock);
+    this.di.registerValue(DeviceService, this.deviceMock.mock);
+    // Note: TemplateManager is NOT registered as a mock here to allow unit testing
+    // of the real TemplateManager. Tests that need a mock can create their own.
+    this.di.registerValue(SqlJsManager, this.sqlJsManagerMock);
+    this.di.registerValue(IndexDatabase, this.indexDbMock);
+    this.di.registerValue(INTERACTION_SERVICE_TOKEN, this.interactionService);
+
+    // Now register the REAL service definitions. The container will wire them up with the mocks above.
+    registerServices(this.di, this.pluginMock as any, this.appMock as any);
+  }
+
+  // --- Fluent Test Setup API ---
+
+  public withFile(
+    path: string,
+    content: string,
+    stats?: Partial<{ mtime: number; size: number }>,
+  ): this {
+    const normPath = Pathing.toVaultPath(path);
+
+    // 1) Always write into the vault mock (source of truth for note content)
+    this.vaultMock.addFile(normPath, content, stats);
+
+    // 2) If the file is in the plugin data directory, expose it via fsMock as well.
+    const pluginDataRoot = Pathing.toVaultPath(this.fsMock.getPluginDataDir() as string);
+    if (normPath.startsWith(pluginDataRoot)) {
+      this.pluginDataFiles.set(normPath, content);
+    }
+
+    return this;
+  }
+
+  public withFrontmatter(path: string, fm: Record<string, any>, body = ""): this {
+    const yaml = stringifyYaml(fm);
+    return this.withFile(path, `---\n${yaml}\n---\n\n${body}`);
+  }
+
+  public withSdrFile(sdrRelativePath: string, luaContent: string): this {
+    this.deviceMock.addSdrFile(sdrRelativePath, luaContent);
+    return this;
+  }
+
+  public withSettings(partial: Partial<KoreaderHighlightImporterSettings>): this {
+    Object.assign(this.settings, partial);
+    this.di.notifySettingsChanged(this.settings, this.settings);
+    return this;
+  }
+
+  public createFile(path: string): TFile {
+    return this.vaultMock.createFileObject(path);
+  }
+
+  // --- Assertion Helpers ---
+
+  /**
+   * Get a fluent assertion API for common test scenarios.
+   * @example
+   * harness.assert()
+   *   .fileExists("note.md")
+   *   .frontmatterMatches("note.md", { title: "Book" })
+   *   .noErrors();
+   */
+  public assert(): TestAssertions {
+    return new TestAssertions(this);
+  }
+
+  public expectFileContent(path: string): string {
+    const normPath = Pathing.toVaultPath(path);
+    const pluginRoot = Pathing.toVaultPath(this.fsMock.getPluginDataDir() as string);
+
+    let content: string | undefined;
+
+    // For plugin data paths (e.g. snapshots), read from pluginDataFiles store.
+    if (normPath.startsWith(pluginRoot)) {
+      content = this.pluginDataFiles.get(normPath);
+    } else {
+      // For regular vault files, use the vault mock as before.
+      content = this.vaultMock.getFileContent(normPath);
+    }
+
+    expect(content, `File "${path}" was not found in the harness vault.`).toBeDefined();
+    return content!;
+  }
+
+  public expectFrontmatter(path: string): Record<string, any> {
+    const content = this.expectFileContent(path);
+    const match = content.match(/^---\n([\s\S]+?)\n---/);
+    expect(match, `File "${path}" does not contain frontmatter.`).toBeTruthy();
+    return parseYaml(match![1]) ?? {};
+  }
+
+  // --- Test-only Controls ---
+
+  public setIndexDbState(state: "persistent" | "in_memory" | "unavailable"): void {
+    this.indexDbMock.__setState(state);
+  }
+
+  // --- Helper Methods ---
+
+  public createExecutorIO(): ExecutorIO {
+    return {
+      app: this.appMock,
+      fs: this.di.resolve(FileSystemService),
+      templateManager: this.di.resolve(TemplateManager),
+      mergeHandler: this.di.resolve(MergeHandler),
+      persistence: this.di.resolve(NotePersistenceService),
+      settings: this.settings,
+      log: this.loggingMock,
+    };
+  }
+
+  public externallyModifyFile(path: string, newContent?: string): void {
+    const normPath = Pathing.toVaultPath(path);
+    const finalContent = newContent ?? this.vaultMock.files.get(normPath) ?? "";
+    this.vaultMock.addFile(path, finalContent, {
+      mtime: (this.vaultMock.fileStats.get(normPath)?.mtime ?? Date.now()) + 1000,
+    });
+  }
+}
+
+export function createHarness(): TestHarness {
+  const harness = new TestHarness();
+  harness.reset();
+  return harness;
+}

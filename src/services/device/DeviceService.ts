@@ -677,27 +677,4 @@ export class DeviceService implements SettingsObserver, Disposable {
       return result;
     }, false);
   }
-
-  /**
-   * Query books from KOReader stats DB that match the given identifiers.
-   *
-   * NOTE: Always returns an empty array. KOReader's statistics database does not
-   * store external identifiers (ISBN, UUID, etc.) in its `book` table.
-   * Identifiers live in the per-book Lua metadata files, not in SQLite.
-   * See `statisticsCore.queryBooksByIdentifiers` for details.
-   *
-   * Callers (e.g. DuplicateFinder) will gracefully fall through to other
-   * matching strategies when this returns empty.
-   */
-  async queryBooksByIdentifiers(
-    identifiers: Array<{ scheme: string; value: string }>,
-  ): Promise<Array<{ id: number; md5: string; title: string; authors: string }>> {
-    if (identifiers.length > 0) {
-      this.log.debug(
-        `Stats DB identifier lookup unavailable (schemes: ${identifiers.map((i) => i.scheme).join(", ")}). ` +
-          `Falling through to next matching strategy.`,
-      );
-    }
-    return [];
-  }
 }

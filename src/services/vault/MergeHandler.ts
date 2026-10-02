@@ -38,7 +38,10 @@ export class MergeHandler {
   private readonly log;
   private readonly modalQueue = new KeyedQueue();
   private readonly mergeQueue = new KeyedQueue();
-  private applyToAllCache: { choice: DuplicateChoice; applyToAll: boolean } | null = null;
+  private applyToAllCache: {
+    choice: DuplicateChoice;
+    applyToAll: boolean;
+  } | null = null;
 
   constructor(
     private app: App,
@@ -180,7 +183,10 @@ export class MergeHandler {
       }
 
       // Fallback to modal
-      const session: DuplicateHandlingSession = { applyToAll: false, choice: null };
+      const session: DuplicateHandlingSession = {
+        applyToAll: false,
+        choice: null,
+      };
       const modal = this.modalFactory(this.app, analysis, message, session);
       const res = await modal.openAndGetChoice();
       const choice = res.choice ?? "skip";

@@ -3,7 +3,7 @@ import { formatDateResult } from "../formatting";
 import { formatDurationHms, formatShortDuration } from "../formatting/dateUtils";
 import { Pathing } from "../pathing";
 import { splitAndTrim, stripHtml } from "../strings/stringUtils";
-import { DISPLAY_KEY_ORDER, normalizeFieldKey, toFriendlyFieldKey } from "./fieldMapping";
+import { canonicalFieldKey, DISPLAY_KEY_ORDER, toFriendlyFieldKey } from "./fieldMapping";
 import type { NormalizedMetadata } from "./types";
 
 /**
@@ -165,9 +165,7 @@ export function formatForDisplay(
   data: NormalizedMetadata,
   opts: FrontmatterSettings,
 ): FrontmatterData {
-  const disabledFields = new Set(
-    opts.disabledFields.map((f) => normalizeFieldKey(f).toLowerCase()),
-  );
+  const disabledFields = new Set(opts.disabledFields.map(canonicalFieldKey));
 
   const result: Partial<FrontmatterData> = {};
   const processedKeys = new Set<string>();
@@ -211,7 +209,7 @@ export function formatForDisplay(
   const processField = (key: string, rawValue: unknown) => {
     const canonicalKey = key as keyof FrontmatterData;
 
-    if (disabledFields.has(key.toLowerCase())) return;
+    if (disabledFields.has(canonicalFieldKey(key))) return;
     if (processedKeys.has(key)) return;
 
     // Skip internal metadata fields that should not appear in frontmatter

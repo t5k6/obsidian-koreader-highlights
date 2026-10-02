@@ -1,9 +1,19 @@
 import { groupSuccessiveHighlights } from "src/lib/formatting/annotationGrouper";
-import { formatDate } from "src/lib/formatting/dateUtils";
-import { compareAnnotations } from "src/lib/formatting/formatUtils";
+import {
+  formatDate,
+  formatKoReaderDatetime,
+  parseKoReaderDatetime,
+} from "src/lib/formatting/dateUtils";
+import { getAnnotationComparator } from "src/lib/formatting/formatUtils";
 import { styleHighlight } from "src/lib/formatting/highlightStyle";
 import { escapeHtml, escapeMarkdown, stripHtml, unescapeHtml } from "src/lib/strings/stringUtils";
-import type { Annotation, CommentStyle, RenderContext, TemplateData } from "src/types";
+import type {
+  Annotation,
+  CommentStyle,
+  HighlightSortOrder,
+  RenderContext,
+  TemplateData,
+} from "src/types";
 import type { IterableCache } from "./cache";
 import { createKohlMarkers } from "./kohlMarkers";
 
@@ -222,8 +232,12 @@ export function renderGroup(
   const data: TemplateData = {
     pageno: head.pageref ?? head.pageno ?? 0,
     pageref: head.pageref,
-    date: formatDate(head.datetime),
-    time: formatDate(head.datetime, "{YYYY}/{MM}/{DD} {HH}:{mm}:{ss}"),
+    // Display fields parse through the STRICT KOReader parser so displayed dates always
+    // agree with datetime-mode sorting: values the comparator rejects render as empty
+    // instead of being interpreted by a second, engine-dependent parser (plan v3 §4).
+    // Generic formatDate remains available for arbitrary strings (dateFormat filter).
+    date: formatKoReaderDatetime(head.datetime),
+    time: formatKoReaderDatetime(head.datetime, "{YYYY}/{MM}/{DD} {HH}:{mm}:{ss}"),
     randomHex: (() => {
       const arr = new Uint8Array(2);
       // Use crypto.getRandomValues from either browser or Node.js
@@ -242,8 +256,8 @@ export function renderGroup(
         .join("");
     })(),
 
-    localeDate: formatDate(head.datetime, "locale"),
-    dailyNoteLink: formatDate(head.datetime, "daily-note"),
+    localeDate: formatKoReaderDatetime(head.datetime, "locale"),
+    dailyNoteLink: formatKoReaderDatetime(head.datetime, "daily-note"),
     chapter: head.chapter?.trim() || "",
     isFirstInChapter: (ctx as any).isFirstInChapter ?? false,
     highlight: mergeHighlightText(group, ctx.separators ?? new Array(group.length - 1).fill(" ")),
@@ -262,14 +276,36 @@ export function renderGroup(
   return compiledFn(data);
 }
 
+export interface RenderAnnotationsOptions {
+  /** KOHL marker style. */
+  commentStyle: CommentStyle;
+  /** Maximum character gap for grouping successive highlights. */
+  maxHighlightGap: number;
+  /**
+   * Highlight order WITHIN chapter sections (issue #36, plan v3 §1/§3).
+   * - "page" (default): book order — historical behavior.
+   * - "datetime": creation order within each chapter; chapters stay grouped as sections
+   *   and are ordered by their earliest highlight. Note-wide order remains
+   *   chapter-sectioned (NOT chronological across the whole note).
+   */
+  sortOrder?: HighlightSortOrder;
+}
+
+/**
+ * Renders a full note body: buckets annotations into chapter sections, sorts each
+ * section with the configured comparator, orders sections, then groups and renders.
+ * Pure and side-effect free.
+ */
 export function renderAnnotations(
   annotations: Annotation[],
   compiledTemplate: (data: TemplateData) => string,
-  commentStyle: CommentStyle,
-  maxHighlightGap: number,
+  options: RenderAnnotationsOptions,
 ): string {
   const anns = annotations ?? [];
   if (anns.length === 0) return "";
+
+  const { commentStyle, maxHighlightGap, sortOrder = "page" } = options;
+  const datetimeMode = sortOrder === "datetime";
 
   const grouped = new Map<string, Annotation[]>();
   for (const ann of anns) {
@@ -279,22 +315,42 @@ export function renderAnnotations(
     grouped.set(chapter, arr);
   }
 
+  const comparator = getAnnotationComparator(sortOrder);
   const chapters = Array.from(grouped.entries()).map(([name, list]) => {
-    const sorted = [...list].sort(compareAnnotations);
-    const startPage = sorted[0]?.pageno ?? 0;
+    const sorted = [...list].sort(comparator);
     return {
       name,
-      startPage,
+      startPage: sorted[0]?.pageno ?? 0,
+      // Smallest pageno in the chapter (datetime-mode tie-break; plan v3 §8.6).
+      // Equal to startPage in page mode, where the pageno is the primary sort key.
+      minPage: sorted.reduce((min, a) => Math.min(min, a.pageno), Number.POSITIVE_INFINITY),
+      // Chapter sort key in datetime mode: earliest VALID creation datetime in the
+      // chapter (+Infinity when the chapter has none — such chapters sort last), with
+      // pageno/name tiebreaks applied in the comparator below (plan v3 §8.6).
+      chapterTime: sorted.reduce<number>((min, a) => {
+        const t = parseKoReaderDatetime(a.datetime)?.getTime();
+        return t !== undefined && t < min ? t : min;
+      }, Number.POSITIVE_INFINITY),
       annotations: sorted.map((a) => ({ ...a, chapter: name })),
     };
   });
 
-  chapters.sort((a, b) => a.startPage - b.startPage);
+  if (datetimeMode) {
+    chapters.sort((a, b) => {
+      if (a.chapterTime !== b.chapterTime) return a.chapterTime - b.chapterTime;
+      if (a.minPage !== b.minPage) return a.minPage - b.minPage;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
+  } else {
+    chapters.sort((a, b) => a.startPage - b.startPage);
+  }
 
   const blocks: string[] = [];
   for (const chapter of chapters) {
     if (chapter.annotations.length === 0) continue;
-    const groups = groupSuccessiveHighlights(chapter.annotations, maxHighlightGap);
+    const groups = groupSuccessiveHighlights(chapter.annotations, maxHighlightGap, {
+      requireNonDecreasingStartPosition: datetimeMode,
+    });
     let isFirst = true;
     for (const g of groups) {
       const rendered = renderGroup(compiledTemplate, g.annotations, {

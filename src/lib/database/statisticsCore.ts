@@ -314,35 +314,3 @@ export function getMd5OccurrenceCount(db: Database, md5: string): number {
   );
   return result?.count ?? 0;
 }
-
-/**
- * Query books that match any of the given identifiers.
- * Identifiers are scheme:value pairs like "uuid:123", "isbn:456", etc.
- *
- * NOTE: KOReader's statistics database (`statistics.sqlite3`) does not store
- * external identifiers (ISBN, UUID, Calibre ID, MOBI-ASIN, etc.) in its `book`
- * table. Those identifiers live exclusively in the per-book Lua metadata
- * sidecar files (`metadata.epub.lua` / `metadata.pdf.lua` / etc.).
- *
- * Because this function only has access to the stats DB (not the Lua metadata),
- * it cannot resolve identifier-based lookups. Calls always return an empty
- * array.
- *
- * To implement this properly, identifiers would need to be stored in the
- * plugin's own index database (index.db) at import time so they can be queried
- * during subsequent duplicate detection. This requires:
- *   1. An extended schema in index.db (e.g. a `book_identifiers` table)
- *   2. Storing identifiers when a book is imported
- *   3. Querying the index instead of the KOReader stats DB
- *
- * Callers (e.g. DuplicateFinder._findViaStrongIdentifiers) will gracefully
- * fall through to other matching strategies (filename probe, MD5, index, scan).
- */
-export function queryBooksByIdentifiers(
-  _db: Database,
-  _identifiers: Array<{ scheme: string; value: string }>,
-): Array<{ id: number; md5: string; title: string; authors: string }> {
-  // KOReader's stats DB book table does not store identifier columns.
-  // See doc comment above for details. Callers fall through gracefully.
-  return [];
-}

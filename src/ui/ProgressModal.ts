@@ -1,6 +1,6 @@
 import type { App } from "obsidian";
 import { Pathing } from "src/lib/pathing";
-import { createButtonRow } from "src/ui/utils/modalComponents";
+import { createButtonRow, setupDialog } from "src/ui/utils/modalComponents";
 import { PromiseModal } from "./PromiseModal";
 
 /**
@@ -38,10 +38,20 @@ export class ProgressModal extends PromiseModal<void> {
 
     contentEl.empty();
     titleEl.setText(this.baseTitle);
+    setupDialog(this);
 
     this.statusEl = contentEl.createEl("p", {
       text: "Collecting files...",
     });
+    this.statusEl.setAttr("role", "status");
+    this.statusEl.setAttr("aria-live", "polite");
+
+    // Build the full DOM up front; elements are toggled via display.
+    this.progressEl = contentEl.createEl("progress");
+    this.progressEl.style.display = "none"; // hidden until setTotal()
+
+    this.spinnerEl = contentEl.createDiv({ cls: "koreader-spinner" });
+    this.spinnerEl.style.display = "none"; // hidden until setIndeterminate(true)
 
     createButtonRow(contentEl, [
       { text: "Cancel", warning: true, onClick: () => this.cancelAndAbort() },
@@ -67,59 +77,52 @@ export class ProgressModal extends PromiseModal<void> {
    * In this state, the progress bar is hidden, and an animated spinner is shown.
    */
   public setIndeterminate(on: boolean): void {
+    if (!this.progressEl || !this.spinnerEl) return;
+
     if (on) {
-      // If the spinner doesn't exist, create it.
-      if (!this.spinnerEl) {
-        this.spinnerEl = this.contentEl.createDiv({ cls: "koreader-spinner" });
-      }
+      // Show spinner, hide progress bar. Title resets to base since a
+      // percentage is meaningless in the indeterminate state.
       this.spinnerEl.style.display = "";
-
-      // Hide the progress bar if it exists.
-      if (this.progressEl) {
-        this.progressEl.style.display = "none";
-      }
-
-      // Reset title to base, as percentage is meaningless here.
+      this.progressEl.style.display = "none";
       this.titleEl.setText(this.baseTitle);
     } else {
-      // Hide the spinner if it exists.
-      if (this.spinnerEl) {
-        this.spinnerEl.style.display = "none";
-      }
-      // Show the progress bar if it exists.
-      if (this.progressEl) {
+      this.spinnerEl.style.display = "none";
+      if (this.total !== null) {
         this.progressEl.style.display = "";
       }
     }
   }
 
-  public setTotal(total: number) {
+  public setTotal(total: number): void {
+    // Guard against zero/negative totals: treat them as "unknown total"
+    // rather than producing NaN percentages.
+    this.total = total > 0 ? total : null;
+
     // Setting a total always implies the state is now determinate.
+    // Must run AFTER `this.total` is assigned: setIndeterminate(false) only
+    // un-hides the progress bar when a total is already known.
     this.setIndeterminate(false);
 
-    this.total = total;
+    if (total <= 0) {
+      console.warn(`ProgressModal.setTotal called with non-positive total: ${total}`);
+    }
     this.setStatus("Processing files...");
 
-    // Create progress element if it doesn't exist yet.
-    if (!this.progressEl) {
-      const el = document.createElement("progress");
-      this.progressEl = el;
-      const buttonContainer = this.contentEl.querySelector(".modal-button-container");
-      if (buttonContainer && buttonContainer.parentElement) {
-        buttonContainer.parentElement.insertBefore(el, buttonContainer);
-      } else {
-        this.contentEl.appendChild(el);
-      }
+    if (this.progressEl) {
+      this.progressEl.max = Math.max(total, 0);
+      this.progressEl.value = 0;
     }
-    this.progressEl.max = total;
-    this.progressEl.value = 0;
   }
 
-  updateProgress(completed: number, currentFileOrMessage?: string) {
-    if (this.progressEl && this.total !== null) {
+  updateProgress(completed: number, currentFileOrMessage?: string): void {
+    if (this.progressEl && this.total !== null && this.total > 0) {
       this.progressEl.value = completed;
-      const percentage = Math.round((completed / this.total) * 100);
+      const percentage = Math.min(100, Math.max(0, Math.round((completed / this.total) * 100)));
       this.titleEl.setText(`${this.baseTitle} (${percentage}%)`);
+    } else if (this.progressEl) {
+      // Unknown total: keep the bar indeterminate and the title percentage-free.
+      this.progressEl.removeAttribute("value");
+      this.titleEl.setText(this.baseTitle);
     }
     if (currentFileOrMessage) {
       // If it's a path, show basename; otherwise show the message as-is

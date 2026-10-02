@@ -10,7 +10,7 @@ import {
 import { isTFile } from "src/lib/obsidian/typeguards";
 import { compile, renderGroup } from "src/lib/templateCore";
 import type { TemplateManager } from "src/services/parsing/TemplateManager";
-import { createButtonRow } from "src/ui/utils/modalComponents";
+import { createButtonRow, focusFirstIn, setupDialog } from "src/ui/utils/modalComponents";
 import type { Annotation, TemplateDefinition } from "../types";
 import { PromiseModal } from "./PromiseModal";
 
@@ -84,6 +84,7 @@ export class TemplatePreviewModal extends PromiseModal<boolean> {
     titleEl.setText(
       this.isCustomTemplate ? `Edit: ${this.template.name}` : `Preview: ${this.template.name}`,
     );
+    setupDialog(this);
     contentEl.createEl("p", { text: this.template.description });
 
     const mainContainer = contentEl.createDiv({
@@ -144,16 +145,7 @@ export class TemplatePreviewModal extends PromiseModal<boolean> {
     this.scope.register([], "Escape", () => this.cancel());
 
     // Set initial focus
-    requestAnimationFrame(() => {
-      const focusable = this.contentEl.querySelector<HTMLElement>(
-        'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex="0"]',
-      );
-      if (focusable) {
-        focusable.focus();
-      } else {
-        this.contentEl.focus();
-      }
-    });
+    focusFirstIn(contentEl);
 
     // Load the render component
     this.renderComponent.load();
@@ -174,7 +166,7 @@ export class TemplatePreviewModal extends PromiseModal<boolean> {
     try {
       await this.app.vault.modify(file, this.editableContent);
       new Notice(`Template '${file.basename}' saved.`);
-      this.resolveAndClose(true); // Signal that a save occurred
+      this.finish(true); // Signal that a save occurred
     } catch (error) {
       new Notice("Error saving template. See console for details.");
       console.error("Failed to save template:", error);

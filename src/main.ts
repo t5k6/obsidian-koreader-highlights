@@ -23,7 +23,7 @@ import { NotePersistenceService } from "./services/vault/NotePersistenceService"
 import type { KoreaderHighlightImporterSettings } from "./types";
 
 export default class KoreaderImporterPlugin extends Plugin {
-  public declare settings: KoreaderHighlightImporterSettings;
+  declare public settings: KoreaderHighlightImporterSettings;
   public settingTab!: SettingsTab;
   public loggingService!: LoggingService;
   private diContainer!: DIContainer;

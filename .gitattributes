@@ -1,0 +1,24 @@
+# Normalize all text file line endings to LF in the repository.
+# Git converts to native EOL on checkout and back to LF on commit,
+# so cross-platform diffs stay clean.
+* text=auto eol=lf
+
+*.ts   text eol=lf
+*.tsx  text eol=lf
+*.js   text eol=lf
+*.mjs  text eol=lf
+*.cjs  text eol=lf
+*.json text eol=lf
+*.jsonc text eol=lf
+*.css  text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.html text eol=lf
+
+# Binary assets — never touch.
+*.7z   binary
+*.zip  binary
+*.png  binary
+*.jpg  binary
+*.wasm binary

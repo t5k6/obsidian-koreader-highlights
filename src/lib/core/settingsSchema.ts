@@ -3,6 +3,7 @@ import {
   DEFAULT_LOGS_FOLDER,
   DEFAULT_TEMPLATES_FOLDER,
 } from "src/constants";
+import { canonicalFieldKey } from "src/lib/metadata/fieldMapping";
 import { Pathing } from "src/lib/pathing";
 import type { KoreaderHighlightImporterSettings, PluginData } from "src/types";
 import { CURRENT_SCHEMA_VERSION } from "src/types";
@@ -103,7 +104,14 @@ export const RawSettingsSchema = z
       .boolean()
       .catch(() => BASE_DEFAULTS.mergeOverlappingHighlights)
       .optional(),
-    commentStyle: z.enum(["html", "md", "none"]).optional(),
+    commentStyle: z
+      .enum(["html", "md", "none"])
+      .catch(() => BASE_DEFAULTS.commentStyle)
+      .optional(),
+    highlightSortOrder: z
+      .enum(["page", "datetime"])
+      .catch(() => BASE_DEFAULTS.highlightSortOrder)
+      .optional(),
     backupRetentionDays: z.coerce
       .number()
       .int()
@@ -158,6 +166,7 @@ export const BASE_DEFAULTS: KoreaderHighlightImporterSettings = {
   maxTimeGapMinutes: 10,
   mergeOverlappingHighlights: true,
   commentStyle: "html" as const,
+  highlightSortOrder: "page" as const,
   backupRetentionDays: 30,
   maxBackupsPerNote: 5,
   scanTimeoutSeconds: 8,
@@ -225,9 +234,11 @@ export function normalizeSettings(raw: unknown): KoreaderHighlightImporterSettin
   }
 
   merged.excludedFolders = merged.excludedFolders.map((f) => String(f).trim()).filter(Boolean);
-  merged.frontmatter.disabledFields = merged.frontmatter.disabledFields
-    .map((f) => String(f).trim())
-    .filter(Boolean);
+  merged.frontmatter.disabledFields = [
+    ...new Set(
+      merged.frontmatter.disabledFields.map((f) => canonicalFieldKey(String(f))).filter(Boolean),
+    ),
+  ];
 
   merged.allowedFileTypes = Array.isArray(merged.allowedFileTypes)
     ? merged.allowedFileTypes.map((s) => String(s).toLowerCase())

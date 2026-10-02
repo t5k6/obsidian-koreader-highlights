@@ -157,12 +157,11 @@ async function renderNoteBody(
 
     throwIfAborted(opts?.signal);
     const s = io.settings;
-    const rendered = renderAnnotations(
-      lua.annotations ?? [],
-      compiled,
-      s.commentStyle,
-      s.maxHighlightGap,
-    );
+    const rendered = renderAnnotations(lua.annotations ?? [], compiled, {
+      commentStyle: s.commentStyle,
+      maxHighlightGap: s.maxHighlightGap,
+      sortOrder: s.highlightSortOrder,
+    });
     return ok(rendered);
   } catch (e: any) {
     io.log.error("Failed to render note body with unexpected error", {

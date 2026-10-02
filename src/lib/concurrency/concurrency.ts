@@ -176,6 +176,24 @@ export class KeyedQueue {
   }
 
   /**
+   * Runs `task` after acquiring all the given keys in canonical (sorted) order,
+   * so the deadlock invariant lives in one place: regardless of argument order,
+   * locks are always taken in the same sequence.
+   * @param keys Keys to acquire (deduplicated and sorted internally).
+   * @param task The asynchronous function to execute once all keys are held.
+   */
+  public runAll<T>(keys: string[], task: () => Promise<T> | T): Promise<T> {
+    const sorted = [...new Set(keys)].sort();
+    let wrapped: () => Promise<T> | T = task;
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const key = sorted[i];
+      const inner = wrapped;
+      wrapped = () => this.run(key, inner);
+    }
+    return Promise.resolve(wrapped());
+  }
+
+  /**
    * @internal
    * FOR TESTING PURPOSES ONLY. Returns the number of active queues.
    */

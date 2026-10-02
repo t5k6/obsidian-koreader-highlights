@@ -1250,10 +1250,10 @@ export class FileSystemService {
   }
 
   /**
-   * Retrieves file stats (mtime) for a path within the vault using the adapter.
+   * Retrieves file stats (mtime, size) for a path within the vault using the adapter.
    * Returns null if the adapter doesn't support `stat` or the file doesn't exist.
    */
-  public async statVaultPath(vaultPath: string): Promise<{ mtime: number } | null> {
+  public async statVaultPath(vaultPath: string): Promise<{ mtime: number; size?: number } | null> {
     const p = Pathing.toVaultPath(vaultPath);
     try {
       // This runtime check is essential. It guards against adapters that
@@ -1262,7 +1262,8 @@ export class FileSystemService {
         const st = await this.adapter.stat(p);
         if (st) {
           const mtime = Number(st.mtime ?? 0);
-          return { mtime: Number.isNaN(mtime) ? 0 : mtime };
+          const size = typeof st.size === "number" ? Number(st.size) : undefined;
+          return { mtime: Number.isNaN(mtime) ? 0 : mtime, size };
         }
       }
       return null;

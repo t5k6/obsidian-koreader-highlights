@@ -1,11 +1,11 @@
 {
-	"id": "koreader-highlights-importer",
-	"name": "KOReader Highlight Importer",
-	"version": "1.4.6",
-	"minAppVersion": "1.7.0",
-	"description": "Imports KOReader highlights.",
-	"author": "Tahsin Kocaman",
-	"authorUrl": "https://github.com/t5k6",
-	"isDesktopOnly": true,
-	"main": "main.js"
+  "id": "koreader-highlights-importer",
+  "name": "KOReader Highlight Importer",
+  "version": "1.4.6",
+  "minAppVersion": "1.7.0",
+  "description": "Imports KOReader highlights.",
+  "author": "Tahsin Kocaman",
+  "authorUrl": "https://github.com/t5k6",
+  "isDesktopOnly": true,
+  "main": "main.js"
 }

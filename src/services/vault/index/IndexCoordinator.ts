@@ -37,6 +37,7 @@ export class IndexCoordinator implements SettingsObserver {
   private readonly recentlyImportedPaths = new Set<string>();
   /** Synchronous in-memory mirror of all tracked KOReader note vault paths. */
   public readonly trackedNotePaths = new Set<string>();
+  private readonly trackedPathsListeners = new Set<() => void>();
   private rebuildController: AbortController | null = null;
 
   constructor(
@@ -147,7 +148,7 @@ export class IndexCoordinator implements SettingsObserver {
     for (const { key, title, authors, vaultPath } of batch) {
       await this.indexRepo.upsertBookWithInstance({ key, id: null, title, authors }, vaultPath);
       if (vaultPath) {
-        this.trackedNotePaths.add(vaultPath);
+        this.touchTrackedPath(vaultPath, true);
       }
     }
   }
@@ -160,7 +161,7 @@ export class IndexCoordinator implements SettingsObserver {
     try {
       const allPaths = await this.indexRepo.getAllVaultPaths();
       for (const p of allPaths) {
-        this.trackedNotePaths.add(p);
+        this.touchTrackedPath(p, true);
       }
     } catch (e) {
       this.log.warn("Failed to populate tracked paths mirror on startup", e);
@@ -208,8 +209,8 @@ export class IndexCoordinator implements SettingsObserver {
       await this.indexRepo.handleRenameFile(oldPath, file.path);
       // Update tracked paths mirror
       if (this.trackedNotePaths.has(oldPath)) {
-        this.trackedNotePaths.delete(oldPath);
-        this.trackedNotePaths.add(file.path);
+        this.touchTrackedPath(oldPath, false);
+        this.touchTrackedPath(file.path, true);
       }
       if (key) {
         this.pathCache.delete(key);
@@ -248,7 +249,7 @@ export class IndexCoordinator implements SettingsObserver {
         }
       }
 
-      this.trackedNotePaths.delete(pathToDelete);
+      this.touchTrackedPath(pathToDelete, false);
       const key = await this.findKeyByVaultPath(pathToDelete);
       const sourcePath = await this.indexRepo.deleteNoteAndResetSource(pathToDelete);
       if (sourcePath) {
@@ -300,7 +301,7 @@ export class IndexCoordinator implements SettingsObserver {
         const { changed, oldKey } = await this.indexRepo.deleteInstanceForFile(file.path);
         if (changed && oldKey) {
           this.pathCache.delete(oldKey);
-          this.trackedNotePaths.delete(file.path);
+          this.touchTrackedPath(file.path, false);
         }
       } else {
         const { changed, oldKey, newKey } = await this.indexRepo.upsertFromMetadata(file.path, {
@@ -311,7 +312,7 @@ export class IndexCoordinator implements SettingsObserver {
         if (changed) {
           if (oldKey) this.pathCache.delete(oldKey);
           if (newKey) this.pathCache.delete(newKey);
-          this.trackedNotePaths.add(file.path);
+          this.touchTrackedPath(file.path, true);
         }
       }
     } catch (e) {
@@ -359,7 +360,7 @@ export class IndexCoordinator implements SettingsObserver {
     }
 
     if (params.vaultPath) {
-      this.trackedNotePaths.add(params.vaultPath);
+      this.touchTrackedPath(params.vaultPath, true);
       this.recentlyImportedPaths.add(params.vaultPath);
       // TTL of 3000ms to guard against redundant metadata updates triggered by the import itself,
       // providing resilience under slow or bursty environments.
@@ -389,7 +390,7 @@ export class IndexCoordinator implements SettingsObserver {
         }
 
         if (params.vaultPath) {
-          this.trackedNotePaths.add(params.vaultPath);
+          this.touchTrackedPath(params.vaultPath, true);
           this.recentlyImportedPaths.add(params.vaultPath);
           setTimeout(() => {
             this.recentlyImportedPaths.delete(params.vaultPath!);
@@ -473,7 +474,7 @@ export class IndexCoordinator implements SettingsObserver {
     await this.indexRepo.upsertBookWithInstance({ key, id, title, authors }, vaultPath);
     this.pathCache.delete(key);
     if (vaultPath) {
-      this.trackedNotePaths.add(vaultPath);
+      this.touchTrackedPath(vaultPath, true);
     }
   }
 
@@ -489,7 +490,7 @@ export class IndexCoordinator implements SettingsObserver {
   }
 
   public async deleteBookInstanceByPath(vaultPath: string): Promise<void> {
-    this.trackedNotePaths.delete(vaultPath);
+    this.touchTrackedPath(vaultPath, false);
     const key = await this.findKeyByVaultPath(vaultPath);
     const changed = await this.indexRepo.deleteInstanceByPath(vaultPath);
     if (changed && key) this.pathCache.delete(key);
@@ -512,7 +513,9 @@ export class IndexCoordinator implements SettingsObserver {
     this.log.warn("Deleting persistent index database file.");
     await this.indexDb.dispose();
     this.pathCache.clear();
-    this.trackedNotePaths.clear();
+    for (const p of [...this.trackedNotePaths]) {
+      this.touchTrackedPath(p, false);
+    }
     try {
       const dbPath = this.fsService.joinPluginDataPath("index.db");
       const exists = await this.fsService.vaultExists(dbPath);
@@ -532,6 +535,33 @@ export class IndexCoordinator implements SettingsObserver {
    */
   public hasFile(path: string): boolean {
     return this.trackedNotePaths.has(path);
+  }
+
+  /**
+   * Subscribes to changes of the tracked-paths mirror. Returns an unsubscribe
+   * function. Listeners fire (unbuffered) whenever paths are added or removed.
+   */
+  public onTrackedPathsChanged(listener: () => void): () => void {
+    this.trackedPathsListeners.add(listener);
+    return () => this.trackedPathsListeners.delete(listener);
+  }
+
+  /** Single mutation point for the mirror so listeners always stay in sync. */
+  private touchTrackedPath(path: string, present: boolean): void {
+    const existed = this.trackedNotePaths.has(path);
+    if (present === existed) return;
+    if (present) {
+      this.trackedNotePaths.add(path);
+    } else {
+      this.trackedNotePaths.delete(path);
+    }
+    for (const listener of this.trackedPathsListeners) {
+      try {
+        listener();
+      } catch (e) {
+        this.log.warn("trackedNotePaths listener threw", e);
+      }
+    }
   }
 
   public invalidateIndexCaches(): void {

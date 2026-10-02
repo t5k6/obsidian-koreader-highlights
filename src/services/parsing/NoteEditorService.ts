@@ -2,7 +2,13 @@ import type { App, TFile } from "obsidian";
 import { isAbortError, KeyedQueue, throwIfAborted } from "src/lib/concurrency";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
 import { extractUidFromFrontmatter } from "src/lib/core/uidRules";
-import type { AppFailure, AppResult, ParseFailure } from "src/lib/errors/types";
+import { toFailure } from "src/lib/errors/mapper";
+import {
+  type AppFailure,
+  type AppResult,
+  isAppFailure,
+  type ParseFailure,
+} from "src/lib/errors/types";
 import * as noteCore from "src/lib/noteCore";
 import { isTFile } from "src/lib/obsidian/typeguards";
 import type { FileSystemService } from "src/services/FileSystemService";
@@ -127,20 +133,23 @@ export class NoteEditorService implements FileMetadataExtractor {
 
   /**
    * Fast, in-place frontmatter edit using Obsidian's API.
+   * Returns a structured Result instead of throwing, so callers stay on the
+   * Result channel and don't need to catch/re-wrap AppFailures.
    */
   public async editFrontmatter(
     file: TFile,
     updater: (fm: Record<string, any>) => void,
     signal?: AbortSignal,
-  ): Promise<void> {
-    throwIfAborted(signal);
+  ): Promise<Result<void, AppFailure>> {
     try {
+      throwIfAborted(signal);
       await this.app.fileManager.processFrontMatter(file, (fm: any) => {
         updater(fm as unknown as Record<string, any>);
       });
+      return ok(undefined);
     } catch (e) {
       this.log.error("editFrontmatter failed", { file: file.path, error: e });
-      throw e;
+      return err(isAppFailure(e) ? e : toFailure(e, file.path, "WriteFailed"));
     }
   }
 
@@ -235,7 +244,10 @@ export class NoteEditorService implements FileMetadataExtractor {
     }
   }
 
-  public async setFrontmatterFields(file: TFile, patch: Record<string, unknown>): Promise<void> {
+  public async setFrontmatterFields(
+    file: TFile,
+    patch: Record<string, unknown>,
+  ): Promise<Result<void, AppFailure>> {
     return this.editFrontmatter(file, (fm) => {
       for (const [k, v] of Object.entries(patch)) {
         if (v === undefined) delete fm[k];

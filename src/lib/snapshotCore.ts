@@ -142,10 +142,28 @@ export function computeSnapshotHash(body: string): string {
 }
 
 /**
+ * Metadata comments are written between the frontmatter and the hashed body.
+ * They are not part of the hash and must be stripped before verification or
+ * when using a snapshot as a merge base.
+ */
+const SNAPSHOT_METADATA_COMMENT_RE = /^<!-- KOHL SNAPSHOT METADATA[\s\S]*?-->\r?\n?(?:\r?\n)?/;
+
+function stripSnapshotMetadata(body: string): string {
+  return body.replace(SNAPSHOT_METADATA_COMMENT_RE, "");
+}
+
+/** Remove the canonical frontmatter separator (LF or CRLF), then any metadata comment. */
+function extractSnapshotBody(body: string): string {
+  const withoutSeparator = body.replace(/^(?:\r?\n){2}/, "");
+  return stripSnapshotMetadata(withoutSeparator);
+}
+
+/**
  * Parse snapshot content to extract hash and body.
  * Uses robust frontmatter parsing that handles all valid YAML variations.
- * For snapshots, remove the standard frontmatter separator (\n\n) added by composeFrontmatter,
- * preserving any additional leading whitespace from manually edited snapshots.
+ * For snapshots, remove the standard frontmatter separator (blank line) added by
+ * composeFrontmatter, preserving any additional leading whitespace from manually
+ * edited snapshots.
  */
 export function parseSnapshotContent(content: string): {
   hash: string | null;
@@ -159,11 +177,9 @@ export function parseSnapshotContent(content: string): {
   }
 
   const body = parseResult.value.body;
-  // Remove the canonical frontmatter separator if it exists at the very beginning.
-  const trimmedBody = body.startsWith("\n\n") ? body.slice(2) : body;
   return {
     hash: parseResult.value.hash,
-    body: trimmedBody,
+    body: extractSnapshotBody(body),
   };
 }
 
@@ -199,9 +215,7 @@ export function verifySnapshotIntegrity(
     return err(error);
   }
 
-  const body = parseResult.value.body;
-  // Remove the canonical frontmatter separator if it exists at the very beginning.
-  const trimmedBody = body.startsWith("\n\n") ? body.slice(2) : body;
+  const trimmedBody = extractSnapshotBody(parseResult.value.body);
 
   const verification = verifySnapshotHash(trimmedBody, parseResult.value.hash);
   if (!verification.ok) {

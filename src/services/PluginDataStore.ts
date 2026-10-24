@@ -1,5 +1,5 @@
 import type { Plugin } from "obsidian";
-import { Mutex } from "src/lib/concurrency/concurrency";
+import { EMPTY_HELD, type HeldLocks, LockKeys, type LockManager } from "src/lib/concurrency";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
 import type { AppFailure } from "src/lib/errors/types";
 import type { FileSystemService } from "src/services/FileSystemService";
@@ -7,14 +7,22 @@ import type { LoggingService } from "src/services/LoggingService";
 import type { KoreaderHighlightImporterSettings, PluginData } from "src/types";
 import { normalizePluginData, normalizeSettings } from "../lib/core/settingsSchema";
 
+/**
+ * Owns `data.json` / `data.json.bak` and the in-memory cache.
+ *
+ * Every read-modify-write of the cache runs under `plugin-data:global`, so two
+ * concurrent `updateSettings` calls cannot lose each other's changes. The byte
+ * layer nests legally underneath: `dir:` (90) for the folder, `vault:` (60) for
+ * each file.
+ */
 export class PluginDataStore {
-  private readonly mutex = new Mutex();
   private cached: PluginData | null = null;
 
   constructor(
     _plugin: Plugin,
     private fs: FileSystemService,
     private log: LoggingService,
+    private locks: LockManager,
   ) {}
 
   private dataPath(): string {
@@ -25,113 +33,85 @@ export class PluginDataStore {
   }
 
   public async load(): Promise<PluginData> {
-    return this.mutex.lock(async () => {
-      if (this.cached) return this.cached;
-
-      const ensured = await this.fs.ensurePluginDataDir();
-      if (isErr(ensured)) {
-        // Type-safe error access
-        const error = ensured.error;
-        this.log.warn("PluginDataStore: failed to ensure plugin data dir", error);
-      }
-
-      let data = await this.fs.tryReadPluginDataJson(this.dataPath());
-      if (!data) {
-        this.log.warn("PluginDataStore: data.json unreadable, trying backup.");
-        data = await this.fs.tryReadPluginDataJson(this.backupPath());
-      }
-      if (!data) {
-        this.log.warn("PluginDataStore: No valid data found. Using defaults.");
-        data = {};
-      }
-
-      const normalized = this.normalize(data);
-      this.cached = normalized;
-      return normalized;
-    });
+    return this.locks.withKey(LockKeys.pluginData(), (held) => this.loadLocked(held), EMPTY_HELD);
   }
 
   private normalize = normalizePluginData;
 
   public async save(data: PluginData): Promise<Result<void, AppFailure>> {
-    return this.mutex.lock(async () => {
-      const ensured = await this.fs.ensurePluginDataDir();
-      if (isErr(ensured)) {
-        const error = ensured.error;
-        this.log.warn("PluginDataStore: failed to ensure plugin data dir before save", error);
-      }
-
-      const primaryResult = await this.fs.writePluginDataJsonAtomic(this.dataPath(), data);
-      if (isErr(primaryResult)) {
-        this.log.error("PluginDataStore: failed to save primary data.json", primaryResult.error);
-        return err(primaryResult.error);
-      }
-
-      const backupResult = await this.fs.writePluginDataJsonAtomic(this.backupPath(), data);
-      if (isErr(backupResult)) {
-        this.log.warn("PluginDataStore: failed to update backup", backupResult.error);
-      }
-
-      this.cached = data;
-      return ok(void 0);
-    });
+    return this.locks.withKey(
+      LockKeys.pluginData(),
+      (held) => this.saveLocked(held, data),
+      EMPTY_HELD,
+    );
   }
 
   /**
-   * Atomically saves new settings. The entire load-transform-save cycle is
-   * serialized under the mutex to prevent lost updates from concurrent calls.
+   * Atomically saves new settings. The entire load-transform-save cycle runs in
+   * one `plugin-data:global` section, so concurrent callers cannot lose updates.
    */
   public async saveSettings(
     newSettings: KoreaderHighlightImporterSettings,
   ): Promise<Result<PluginData, AppFailure>> {
-    return this.mutex.lock(async () => {
-      const curr = this.cached ?? (await this.loadUnderLock());
-      const next: PluginData = {
-        ...curr,
-        settings: normalizeSettings(newSettings),
-      };
-      const saveResult = await this.saveUnderLock(next);
-      if (isErr(saveResult)) {
-        return err(saveResult.error);
-      }
-      return ok(next);
-    });
+    return this.locks.withKey(
+      LockKeys.pluginData(),
+      async (held) => {
+        const curr = this.cached ?? (await this.loadLocked(held));
+        const next: PluginData = {
+          ...curr,
+          settings: normalizeSettings(newSettings),
+        };
+        const saveResult = await this.saveLocked(held, next);
+        if (isErr(saveResult)) {
+          return err(saveResult.error);
+        }
+        return ok(next);
+      },
+      EMPTY_HELD,
+    );
   }
 
   /**
    * Atomically updates settings via an updater function. The entire
-   * load-transform-save cycle is serialized under the mutex.
+   * load-transform-save cycle runs in one `plugin-data:global` section.
    */
   public async updateSettings(
     updater: (
       current: KoreaderHighlightImporterSettings,
     ) => Partial<KoreaderHighlightImporterSettings>,
   ): Promise<Result<PluginData, AppFailure>> {
-    return this.mutex.lock(async () => {
-      const curr = this.cached ?? (await this.loadUnderLock());
-      const newPartial = updater(curr.settings);
-      const nextSettings = { ...curr.settings, ...newPartial };
-      const next: PluginData = {
-        ...curr,
-        settings: normalizeSettings(nextSettings),
-      };
-      const saveResult = await this.saveUnderLock(next);
-      if (isErr(saveResult)) {
-        return err(saveResult.error);
-      }
-      return ok(next);
-    });
+    return this.locks.withKey(
+      LockKeys.pluginData(),
+      async (held) => {
+        const curr = this.cached ?? (await this.loadLocked(held));
+        const newPartial = updater(curr.settings);
+        const nextSettings = { ...curr.settings, ...newPartial };
+        const next: PluginData = {
+          ...curr,
+          settings: normalizeSettings(nextSettings),
+        };
+        const saveResult = await this.saveLocked(held, next);
+        if (isErr(saveResult)) {
+          return err(saveResult.error);
+        }
+        return ok(next);
+      },
+      EMPTY_HELD,
+    );
   }
 
   /**
-   * Load data while already holding the mutex. Internal use only.
+   * Load data while already holding `plugin-data:global`. Internal use only.
    */
-  private async loadUnderLock(): Promise<PluginData> {
+  private async loadLocked(held: HeldLocks): Promise<PluginData> {
+    held.assertHolds(LockKeys.pluginData(), "PluginDataStore.loadLocked");
     if (this.cached) return this.cached;
 
-    const ensured = await this.fs.ensurePluginDataDir();
+    const ensured = await this.fs.ensurePluginDataDir(held);
     if (isErr(ensured)) {
-      this.log.warn("PluginDataStore: failed to ensure plugin data dir", ensured.error);
+      // Type-safe error access
+      const error = ensured.error;
+      this.log.warn("PluginDataStore: failed to ensure plugin data dir", error);
     }
 
     let data = await this.fs.tryReadPluginDataJson(this.dataPath());
@@ -150,10 +130,11 @@ export class PluginDataStore {
   }
 
   /**
-   * Save data while already holding the mutex. Internal use only.
+   * Save data while already holding `plugin-data:global`. Internal use only.
    */
-  private async saveUnderLock(data: PluginData): Promise<Result<void, AppFailure>> {
-    const ensured = await this.fs.ensurePluginDataDir();
+  private async saveLocked(held: HeldLocks, data: PluginData): Promise<Result<void, AppFailure>> {
+    held.assertHolds(LockKeys.pluginData(), "PluginDataStore.saveLocked");
+    const ensured = await this.fs.ensurePluginDataDir(held);
     if (isErr(ensured)) {
       this.log.warn("PluginDataStore: failed to ensure plugin data dir before save", ensured.error);
     }

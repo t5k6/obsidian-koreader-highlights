@@ -31,37 +31,37 @@
   "dependencies": {
     "@floating-ui/dom": "^1.8.0",
     "luaparse": "^0.3.1",
-    "node-diff3": "^3.2.1",
-    "obsidian": "^1.13.1",
-    "sql.js": "^1.14.2",
-    "zod": "^4.6.5"
+    "node-diff3": "^4.0.0",
+    "obsidian": "^1.14.4",
+    "sql.js": "^1.17.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.15",
+    "@biomejs/biome": "^2.6.9",
     "@types/diff3": "^0.0.2",
     "@types/js-yaml": "^4.0.9",
     "@types/jsdom": "30.0.0",
     "@types/luaparse": "^0.2.13",
     "@types/node": "26.4.1",
-    "@types/sql.js": "^1.4.11",
-    "@vitest/coverage-v8": "^5.0.3",
+    "@types/sql.js": "^1.16.1",
+    "@vitest/coverage-v8": "^5.1.2",
     "cross-env": "10.1.0",
-    "dependency-cruiser": "^18.5.0",
+    "dependency-cruiser": "^18.9.0",
     "esbuild": "^0.28.2",
     "husky": "^9.1.7",
-    "js-yaml": "^5.4.2",
-    "jsdom": "30.0.1",
-    "lint-staged": "^17.6.0",
+    "js-yaml": "^5.5.0",
+    "jsdom": "31.0.1",
+    "lint-staged": "^17.6.3",
     "tslib": "2.8.1",
     "typescript": "^7.0.2",
     "vite-tsconfig-paths": "^6.1.1",
-    "vitest": "^5.0.3",
-    "vitest-mock-extended": "^5.1.1"
+    "vitest": "^5.1.2",
+    "vitest-mock-extended": "^6.0.1"
   },
   "lint-staged": {
     "*.{js,cjs,mjs,ts,tsx,json,jsonc,css,md}": [
       "biome check --write --no-errors-on-unmatched --files-ignore-unknown=true"
     ]
   },
-  "packageManager": "pnpm@12.3.4"
+  "packageManager": "pnpm@12.23.0"
 }

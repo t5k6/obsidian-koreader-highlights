@@ -35,6 +35,17 @@ export function deepCanonicalize(val: unknown): unknown {
 export function deepEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
 
+  // Objects with no enumerable keys (Date, RegExp) would otherwise compare
+  // vacuously equal, so handle the common value types explicitly.
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  if (a instanceof RegExp || b instanceof RegExp) {
+    return (
+      a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags
+    );
+  }
+
   if (isObject(a) && isObject(b)) {
     const aIsArray = Array.isArray(a);
     const bIsArray = Array.isArray(b);

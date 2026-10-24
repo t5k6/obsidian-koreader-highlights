@@ -33,10 +33,6 @@ const CANONICAL_KEYS_BY_LOWER = Object.fromEntries(
   Object.keys(CANONICAL_TO_FRIENDLY).map((k) => [k.toLowerCase(), k]),
 );
 
-export function normalizeFieldKey(key: string): string {
-  return FRIENDLY_TO_CANONICAL[key.toLowerCase()] ?? key;
-}
-
 /**
  * Case-insensitive, friendly-or-canonical → canonical key.
  *

@@ -9,6 +9,12 @@ import {
   VAULT_TOKEN,
 } from "src/core/tokens";
 import { CacheManager } from "src/lib/cache";
+import {
+  EMPTY_HELD,
+  type HeldLocks,
+  LockManager,
+  type LockManagerOptions,
+} from "src/lib/concurrency/LockManager";
 import type { Logger } from "src/lib/core/Logger";
 import { DEFAULT_SETTINGS } from "src/lib/core/settingsSchema";
 import { Pathing } from "src/lib/pathing";
@@ -232,10 +238,6 @@ import {
 import { createLoggerMock, type MockLoggingService } from "../doubles/createLoggerMock";
 import { createPluginMock, type MockPlugin } from "../doubles/createPluginMock";
 import { createSqlJsManagerMock, type MockSqlJsManager } from "../doubles/createSqlJsManagerMock";
-import {
-  createTemplateManagerMock,
-  type MockTemplateManager,
-} from "../doubles/createTemplateManagerMock";
 import { createVaultMock, type MockVault } from "../doubles/createVaultMock";
 
 export class TestHarness {
@@ -252,11 +254,16 @@ export class TestHarness {
   public loggingMock!: MockLoggingService;
   public fsMock!: MockFileSystemService;
   public deviceMock!: MockDeviceService;
-  public templateManagerMock!: MockTemplateManager;
   public sqlJsManagerMock!: MockSqlJsManager;
   public indexDbMock!: MockIndexDatabase;
   public cacheManager!: CacheManager;
   public interactionService!: InteractionService;
+  /**
+   * The real singleton registered by `registerServices`. Frozen after
+   * `reset()`: tests that need a different configuration (e.g. a stall
+   * collector) construct their own `LockManager` and pass it directly.
+   */
+  public locks!: LockManager;
 
   constructor() {
     // Lazy init: actual wiring is done on-demand via reset().
@@ -268,7 +275,7 @@ export class TestHarness {
     }
   }
 
-  public reset(): void {
+  public reset(lockOptions: LockManagerOptions = {}): void {
     this.settings = { ...DEFAULT_SETTINGS };
 
     // --- 1. Create all mocks. They are self-contained or depend only on raw state. ---
@@ -291,10 +298,10 @@ export class TestHarness {
       pluginDataFiles: this.pluginDataFiles,
       fileObjects: this.vaultMock.fileObjects,
       createFileObject: (path) => this.vaultMock.createFileObject(path),
+      addFile: (path, content, stats) => this.vaultMock.addFile(path, content, stats),
     });
 
     this.deviceMock = createDeviceServiceMock();
-    this.templateManagerMock = createTemplateManagerMock();
     this.sqlJsManagerMock = createSqlJsManagerMock();
     this.indexDbMock = createIndexDatabaseMock();
     this.interactionService = {
@@ -308,10 +315,10 @@ export class TestHarness {
 
     // --- 2. Create and configure the DI Container ---
     this.di = new DIContainer(this.loggingMock.scoped("DIContainer") as unknown as Logger);
-    this.registerDependencies();
+    this.registerDependencies(lockOptions);
   }
 
-  private registerDependencies(): void {
+  private registerDependencies(lockOptions: LockManagerOptions): void {
     // Register foundational values and ALL mocks first.
     // This ensures that when real services are constructed, they receive the mock dependencies.
     this.di.registerValue(APP_TOKEN, this.appMock);
@@ -329,7 +336,8 @@ export class TestHarness {
     this.di.registerValue(INTERACTION_SERVICE_TOKEN, this.interactionService);
 
     // Now register the REAL service definitions. The container will wire them up with the mocks above.
-    registerServices(this.di, this.pluginMock as any, this.appMock as any);
+    registerServices(this.di, this.pluginMock as any, this.appMock as any, lockOptions);
+    this.locks = this.di.resolve(LockManager);
   }
 
   // --- Fluent Test Setup API ---
@@ -405,6 +413,16 @@ export class TestHarness {
     return content!;
   }
 
+  /**
+   * Existence check for plugin-data files (snapshots, backups, index db).
+   * They live in a separate in-memory store from vault files, so the generic
+   * `assert().fileExists()` cannot see them.
+   */
+  public pluginDataFileExists(relativePath: string): boolean {
+    const full = this.fsMock.joinPluginDataPath(relativePath) as string;
+    return this.pluginDataFiles.has(Pathing.toVaultPath(full));
+  }
+
   public expectFrontmatter(path: string): Record<string, any> {
     const content = this.expectFileContent(path);
     const match = content.match(/^---\n([\s\S]+?)\n---/);
@@ -420,7 +438,21 @@ export class TestHarness {
 
   // --- Helper Methods ---
 
-  public createExecutorIO(): ExecutorIO {
+  /**
+   * The DI-resolved (real) `TemplateManager` — the single source of truth for
+   * template behavior in tests.
+   *
+   * The harness intentionally does NOT expose a shadow template mock: a shadow
+   * instance is unreachable from `createExecutorIO()` / `ImportService`, which
+   * resolve `TemplateManager` from the container. Tests that need to control
+   * template rendering must spy on this instance (or on
+   * `createExecutorIO().templateManager`, which is the same object).
+   */
+  public get templateManager(): TemplateManager {
+    return this.di.resolve(TemplateManager);
+  }
+
+  public createExecutorIO(held: HeldLocks = EMPTY_HELD): ExecutorIO {
     return {
       app: this.appMock,
       fs: this.di.resolve(FileSystemService),
@@ -429,6 +461,7 @@ export class TestHarness {
       persistence: this.di.resolve(NotePersistenceService),
       settings: this.settings,
       log: this.loggingMock,
+      held,
     };
   }
 
@@ -441,8 +474,8 @@ export class TestHarness {
   }
 }
 
-export function createHarness(): TestHarness {
+export function createHarness(lockOptions: LockManagerOptions = {}): TestHarness {
   const harness = new TestHarness();
-  harness.reset();
+  harness.reset(lockOptions);
   return harness;
 }

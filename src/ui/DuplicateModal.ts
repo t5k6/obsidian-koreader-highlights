@@ -89,6 +89,11 @@ export class DuplicateHandlingModal
           text: `This import will update ${this.match.modifiedHighlights} existing highlight(s).`,
           type: "modify",
         });
+      if ((this.match.removedHighlights ?? 0) > 0)
+        items.push({
+          text: `This import will keep ${this.match.removedHighlights} highlight(s) that are no longer in KOReader, under a "Removed in KOReader" section.`,
+          type: "info",
+        });
       this.renderStatsList(main, "Summary of Changes", items);
     }
 

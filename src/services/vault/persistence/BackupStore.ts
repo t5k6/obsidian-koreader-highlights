@@ -5,8 +5,14 @@ import {
   type ParsedBackupFilename,
   parseBackupFilename,
 } from "src/lib/backupCore";
-import type { KeyedQueue } from "src/lib/concurrency";
-import { getOptimalConcurrency, runPool } from "src/lib/concurrency";
+import {
+  EMPTY_HELD,
+  getOptimalConcurrency,
+  type HeldLocks,
+  LockKeys,
+  type LockManager,
+  runPool,
+} from "src/lib/concurrency";
 import { sha1Hex } from "src/lib/core/crypto";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
 import { toFailure } from "src/lib/errors/mapper";
@@ -49,7 +55,7 @@ export class BackupStore {
   constructor(
     private readonly fs: FileSystemService,
     loggingService: LoggingService,
-    private readonly queue: KeyedQueue,
+    private readonly locks: LockManager,
     private readonly identity: IdentityStore,
     private readonly snapshots: SnapshotStore,
   ) {
@@ -57,15 +63,37 @@ export class BackupStore {
     this.backupDir = this.fs.joinPluginDataPath("backups");
   }
 
-  private withFileLock<T>(fileOrPath: TFile | string, task: () => Promise<T>): Promise<T> {
+  private withNoteLock<T>(
+    fileOrPath: TFile | string,
+    task: (held: HeldLocks) => Promise<T>,
+    parent: HeldLocks,
+  ): Promise<T> {
     const path = typeof fileOrPath === "string" ? fileOrPath : fileOrPath.path;
-    return this.queue.run(`file:${path}`, task);
+    return this.locks.withKey(LockKeys.note(path), task, parent);
   }
 
   public async createBackup(
     targetFile: TFile,
     opts?: { skipIfDuplicate?: boolean; uid?: string },
+    parent: HeldLocks = EMPTY_HELD,
   ): Promise<Result<boolean, AppFailure>> {
+    return this.withNoteLock(
+      targetFile,
+      (held) => this.createBackupLocked(held, targetFile, opts),
+      parent,
+    );
+  }
+
+  /**
+   * The body of {@link createBackup}, for callers that already hold
+   * `note:<path>` (e.g. `NoteWriter` and `restoreBackup`).
+   */
+  public async createBackupLocked(
+    held: HeldLocks,
+    targetFile: TFile,
+    opts?: { skipIfDuplicate?: boolean; uid?: string },
+  ): Promise<Result<boolean, AppFailure>> {
+    held.assertHolds(LockKeys.note(targetFile.path), "BackupStore.createBackupLocked");
     const uid = opts?.uid ?? this.identity.tryGetId(targetFile);
     const backupFileName = generateBackupFileName(targetFile.basename, targetFile.path, uid);
     const backupPath = Pathing.joinVaultPath(this.backupDir, backupFileName);
@@ -78,7 +106,7 @@ export class BackupStore {
 
     // --- DUPLICATE DETECTION LOGIC ---
     if (opts?.skipIfDuplicate) {
-      const latestBackup = await this.getLatestBackupForFile(targetFile.path);
+      const latestBackup = await this.getLatestBackupForFile(targetFile.path, uid);
       if (latestBackup) {
         const latestContentRes = await this.fs.readVaultText(latestBackup.path);
         if (!isErr(latestContentRes)) {
@@ -227,12 +255,30 @@ export class BackupStore {
   }
 
   /**
-   * Find the most recent backup file for a given target file.
-   * Uses the pathHash in the filename to identify backups for the same file.
-   * Avoids loading/parsing/sorting the whole backup directory: filenames are
-   * pre-filtered by the dash-delimited path hash segment before parsing.
+   * Decide whether a parsed backup belongs to the note identified by
+   * `(pathHash, uid)`:
+   * - UID match wins: it survives folder moves.
+   * - pathHash is only a fallback for legacy (UID-less) backups, or when the
+   *   note has no UID yet. A new-format backup carrying a different UID at the
+   *   same path belongs to a note that previously occupied that path.
    */
-  private async getLatestBackupForFile(filePath: string): Promise<ParsedBackupEntry | null> {
+  private isBackupOf(parsed: ParsedBackupFilename, pathHash: string, uid?: string | null): boolean {
+    if (uid && parsed.uid === uid) return true;
+    if (parsed.pathHash !== pathHash) return false;
+    return !uid || parsed.uid === null;
+  }
+
+  /**
+   * Find the most recent backup file for a given target file.
+   * Uses the UID (stable across moves) and the pathHash in the filename to
+   * identify backups for the same file.
+   * Avoids loading/parsing/sorting the whole backup directory: filenames are
+   * pre-filtered by the dash-delimited path hash / UID segment before parsing.
+   */
+  private async getLatestBackupForFile(
+    filePath: string,
+    uid?: string | null,
+  ): Promise<ParsedBackupEntry | null> {
     const pathHash = getBackupPathHash(filePath);
     const filePaths = await this.fs.walkVaultDirPaths(this.backupDir, {
       recursive: true,
@@ -244,9 +290,11 @@ export class BackupStore {
       const basename = Pathing.vaultBasenameOf(path);
       // Cheap pre-filter: the path hash is a dash-delimited segment in both
       // new- and legacy-format backup filenames.
-      if (!basename.includes(`-${pathHash}-`)) continue;
+      if (!basename.includes(`-${pathHash}-`) && !(uid && basename.includes(`-${uid}-`))) {
+        continue;
+      }
       const parsed = parseBackupFilename(basename);
-      if (parsed && parsed.pathHash === pathHash) {
+      if (parsed && this.isBackupOf(parsed, pathHash, uid)) {
         if (!latest || parsed.timestamp.getTime() > latest.parsed.timestamp.getTime()) {
           latest = { path, basename, size: 0, parsed };
         }
@@ -256,16 +304,18 @@ export class BackupStore {
   }
 
   /**
-   * Find all backups for a given file by matching the pathHash in the filename.
+   * Find all backups for a given file by UID first, falling back to pathHash
+   * for legacy backups. UID grouping survives folder moves.
    * Returns backups sorted by timestamp (newest first).
    */
   public async getBackupsForFile(file: TFile): Promise<BackupInfo[]> {
     try {
       const pathHash = getBackupPathHash(file.path);
+      const uid = this.identity.tryGetId(file);
       const backups = await this.loadAllParsedBackups({ includeSize: true });
 
       return backups
-        .filter((entry) => entry.parsed.pathHash === pathHash)
+        .filter((entry) => this.isBackupOf(entry.parsed, pathHash, uid))
         .map((entry) => {
           const timestamp = entry.parsed.timestamp;
           return {
@@ -291,48 +341,58 @@ export class BackupStore {
    * @returns Result indicating success or failure
    */
   public async restoreBackup(file: TFile, backupPath: string): Promise<Result<void, AppFailure>> {
-    return this.withFileLock(file, async () => {
-      try {
-        // Step 1: Create a safety backup of the current state
-        const safetyBackupRes = await this.createBackup(file);
-        if (isErr(safetyBackupRes)) {
-          this.log.warn(`Failed to create safety backup before restore`, safetyBackupRes.error);
-          // Continue anyway - the restore is more important than the safety backup
-        }
-
-        // Step 2: Read the backup content
-        const backupContentRes = await this.fs.readVaultText(backupPath);
-        if (isErr(backupContentRes)) {
-          return err(toFailure(backupContentRes.error, backupPath, "ReadFailed"));
-        }
-
-        // Step 3: Replace the file content atomically
-        const writeRes = await this.fs.writeVaultTextAtomic(file.path, backupContentRes.value);
-        if (isErr(writeRes)) {
-          return err(toFailure(writeRes.error, file.path, "WriteFailed"));
-        }
-
-        // Step 4: CRITICAL - Reset the 3-way merge baseline to the restored content
-        const uid = this.identity.tryGetId(file);
-        if (uid) {
-          const snapshotRes = await this.snapshots.createFromContent(
-            uid,
-            backupContentRes.value,
-            file.path,
-          );
-          if (isErr(snapshotRes)) {
-            this.log.warn(`Failed to reset snapshot after restore`, snapshotRes.error);
-            // Don't fail the restore operation, but log the warning
+    return this.withNoteLock(
+      file,
+      async (held) => {
+        try {
+          // Step 1: Create a safety backup of the current state
+          const safetyBackupRes = await this.createBackupLocked(held, file);
+          if (isErr(safetyBackupRes)) {
+            this.log.warn(`Failed to create safety backup before restore`, safetyBackupRes.error);
+            // Continue anyway - the restore is more important than the safety backup
           }
-        }
 
-        this.log.info(`Successfully restored ${file.path} from backup ${backupPath}`);
-        return ok(undefined);
-      } catch (error) {
-        this.log.error(`Failed to restore backup for ${file.path}`, error);
-        return err(toFailure(error, file.path, "WriteFailed"));
-      }
-    });
+          // Step 2: Read the backup content
+          const backupContentRes = await this.fs.readVaultText(backupPath);
+          if (isErr(backupContentRes)) {
+            return err(toFailure(backupContentRes.error, backupPath, "ReadFailed"));
+          }
+
+          // Step 3: Replace the file content atomically
+          const writeRes = await this.fs.writeVaultTextAtomic(
+            file.path,
+            backupContentRes.value,
+            held,
+          );
+          if (isErr(writeRes)) {
+            return err(toFailure(writeRes.error, file.path, "WriteFailed"));
+          }
+
+          // Step 4: CRITICAL - Reset the 3-way merge baseline to the restored content.
+          // `snapshot:` (50) is acquired under `note:` (40): legal by rank.
+          const uid = this.identity.tryGetId(file);
+          if (uid) {
+            const snapshotRes = await this.snapshots.createFromContent(
+              uid,
+              backupContentRes.value,
+              file.path,
+              held,
+            );
+            if (isErr(snapshotRes)) {
+              this.log.warn(`Failed to reset snapshot after restore`, snapshotRes.error);
+              // Don't fail the restore operation, but log the warning
+            }
+          }
+
+          this.log.info(`Successfully restored ${file.path} from backup ${backupPath}`);
+          return ok(undefined);
+        } catch (error) {
+          this.log.error(`Failed to restore backup for ${file.path}`, error);
+          return err(toFailure(error, file.path, "WriteFailed"));
+        }
+      },
+      EMPTY_HELD,
+    );
   }
 
   private async parseAndSortBackupFiles(

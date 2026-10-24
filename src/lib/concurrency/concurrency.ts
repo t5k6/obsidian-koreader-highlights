@@ -87,53 +87,6 @@ export class Mutex {
 }
 
 /**
- * Serializes async tasks per key using a provided map as storage.
- * Ensures tasks for the same key run strictly one-by-one.
- * Cleans up the key when the last task settles.
- */
-export function runExclusiveWithMap<T>(
-  map: Map<string, Promise<unknown>>,
-  key: string,
-  task: () => Promise<T>,
-): Promise<T> {
-  const existing = map.get(key);
-  const chained = existing
-    ? existing.then(task, task) // Execute task regardless of prior success or failure
-    : task();
-
-  // Track this key with the newest promise
-  map.set(key, chained as Promise<unknown>);
-
-  const result = new Promise<T>((resolve, reject) => {
-    chained.then(resolve, reject);
-  });
-
-  // Cleanup once the task settles, but only if still the tail
-  chained.finally(() => {
-    if (map.get(key) === chained) {
-      map.delete(key);
-    }
-  });
-
-  // Attach a no-op catch handler to prevent unhandled rejection errors in test runners.
-  // This does not alter the promise's final resolved/rejected state for the caller.
-  chained.catch(() => {
-    /* no-op */
-  });
-
-  return result as Promise<T>;
-}
-
-/**
- * Global convenience: coordinates tasks across all callers of this module.
- * Useful if you want cross-service serialization for shared keys (e.g., vault paths).
- */
-const __globalExclusive = new Map<string, Promise<unknown>>();
-export function runExclusive<T>(key: string, task: () => Promise<T>): Promise<T> {
-  return runExclusiveWithMap(__globalExclusive, key, task);
-}
-
-/**
  * Provides per-key serial execution of asynchronous tasks. If a task fails,
  * subsequent tasks for the same key will still be executed after the failure.
  * This is a lightweight, memory-safe alternative to maintaining a pool of mutexes.
@@ -142,55 +95,65 @@ export class KeyedQueue {
   private queues = new Map<string, Promise<unknown>>();
 
   /**
+   * Reserves a slot on the queue for `key`, synchronously.
+   *
+   * The returned `wait` settles when every previously reserved slot for the key
+   * has released; it never rejects. The caller owns the slot from the moment
+   * `reserve` returns (i.e. it is queued, not yet holding) until `release()`.
+   * `release` is idempotent and never throws.
+   *
+   * Because reservation is synchronous, several keys can be reserved in one
+   * turn with no interleaving — the primitive that makes `LockManager.withKeys`
+   * atomic.
+   */
+  public reserve(key: string): { wait: Promise<void>; release: () => void } {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    const prev = this.queues.get(key) ?? Promise.resolve();
+    // Prior holder settled, either way: a failed task must not block its queue.
+    const wait = prev.then(
+      () => undefined,
+      () => undefined,
+    );
+    const occupancy = wait.then(() => gate); // our holding interval
+    this.queues.set(key, occupancy);
+
+    occupancy.catch(() => {
+      /* occupancy never rejects; defensive for tail cleanup */
+    });
+
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      releaseGate();
+      // Only the tail removes the entry; earlier holders must keep the chain.
+      if (this.queues.get(key) === occupancy) this.queues.delete(key);
+    };
+    return { wait, release };
+  }
+
+  /**
    * Schedules a task to be run after all previously scheduled tasks for the
    * same key have completed.
+   *
+   * The task always starts one microtask after `run` is called (`await wait`),
+   * even when the key is uncontended.
    * @param key A unique identifier for the queue (e.g., a file path).
    * @param task The asynchronous function to execute.
    * @returns A promise that resolves or rejects with the result of the task.
    */
-  public run<T>(key: string, task: () => Promise<T> | T): Promise<T> {
-    const existing = this.queues.get(key);
-    const taskWrapper = async () => task();
-
-    const current = existing ? existing.then(taskWrapper, taskWrapper) : taskWrapper();
-
-    this.queues.set(key, current);
-
-    const result = new Promise<T>((resolve, reject) => {
-      current.then(resolve, reject);
-    });
-
-    current.finally(() => {
-      if (this.queues.get(key) === current) {
-        this.queues.delete(key);
-      }
-    });
-
-    // Attach a no-op catch handler to prevent unhandled rejection errors in test runners.
-    // This does not alter the promise's final resolved/rejected state for the caller.
-    current.catch(() => {
-      /* no-op */
-    });
-
-    return result;
-  }
-
-  /**
-   * Runs `task` after acquiring all the given keys in canonical (sorted) order,
-   * so the deadlock invariant lives in one place: regardless of argument order,
-   * locks are always taken in the same sequence.
-   * @param keys Keys to acquire (deduplicated and sorted internally).
-   * @param task The asynchronous function to execute once all keys are held.
-   */
-  public runAll<T>(keys: string[], task: () => Promise<T> | T): Promise<T> {
-    const sorted = [...new Set(keys)].sort();
-    let wrapped: () => Promise<T> | T = task;
-    for (let i = sorted.length - 1; i >= 0; i--) {
-      const key = sorted[i];
-      const inner = wrapped;
-      wrapped = () => this.run(key, inner);
+  public async run<T>(key: string, task: () => Promise<T> | T): Promise<T> {
+    const reservation = this.reserve(key);
+    await reservation.wait;
+    try {
+      return await task();
+    } finally {
+      reservation.release();
     }
-    return Promise.resolve(wrapped());
   }
 
   /**
@@ -199,6 +162,25 @@ export class KeyedQueue {
    */
   public _getInternalQueueCount(): number {
     return this.queues.size;
+  }
+
+  /**
+   * @internal
+   * FOR DIAGNOSTICS ONLY. Returns every key with an active holder or waiter.
+   */
+  public _getActiveKeys(): string[] {
+    return [...this.queues.keys()];
+  }
+
+  /**
+   * @internal
+   * FOR LOCK DIAGNOSTICS ONLY. True when `key` already has a holder or waiter,
+   * i.e. a reservation taken right now will actually queue. Lets `LockManager`
+   * arm a stall timer (and capture a call site) only where a stall is possible:
+   * an uncontended reservation settles in one microtask.
+   */
+  public _isOccupied(key: string): boolean {
+    return this.queues.has(key);
   }
 }
 

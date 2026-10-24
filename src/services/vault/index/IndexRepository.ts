@@ -154,6 +154,7 @@ export class IndexRepository {
     vaultPath?: string | null;
     title?: string;
     authors?: string;
+    identifiers?: readonly { scheme: string; value: string }[] | null;
   }): Promise<void> {
     const concurrentDb = await this.getConcurrentDb();
     await concurrentDb.writeTx((d: Database) => {
@@ -167,6 +168,16 @@ export class IndexRepository {
         params.md5 ?? null,
       );
       executeWrite(d, upsertSource);
+
+      // Identifiers use replace semantics when provided (they mirror the current
+      // doc_props); omitted/null preserves previously recorded ones, matching the
+      // COALESCE behavior of book_key/md5 above. An empty list clears them.
+      if (params.identifiers) {
+        executeWrite(d, QueryBuilders.deleteSourceIdentifiers(params.path));
+        for (const id of params.identifiers) {
+          executeWrite(d, QueryBuilders.upsertSourceIdentifier(params.path, id.scheme, id.value));
+        }
+      }
 
       if (params.vaultPath && params.bookKey) {
         const book: BookRow = {
@@ -402,6 +413,20 @@ export class IndexRepository {
         book_key: row.book_key as string | null,
         md5: row.md5 as string | null,
       }));
+    });
+  }
+
+  /**
+   * Get import sources carrying a given strong identifier (plan A7).
+   */
+  async getImportSourcesByIdentifier(
+    scheme: string,
+    value: string,
+  ): Promise<Array<{ source_path: string; book_key: string | null }>> {
+    const concurrentDb = await this.getConcurrentDb();
+    return concurrentDb.execute((d: Database) => {
+      const q = QueryBuilders.selectSourcesByIdentifier(scheme, value);
+      return executeTyped(d, q, RowMappers.sourceBookKey);
     });
   }
 

@@ -15,7 +15,7 @@ import type { ParseFailure } from "src/lib/errors/types";
 import type { Annotation, DocProps, DrawerType, LuaMetadata, PositionObject } from "src/types";
 import { DRAWER_TYPES } from "src/types";
 import { z } from "zod";
-import { normalizeFieldKey } from "../metadata/fieldMapping";
+import { canonicalFieldKey } from "../metadata/fieldMapping";
 import { normalizeWhitespace } from "../strings/stringUtils";
 
 // ============================================================================
@@ -325,7 +325,7 @@ function mapAnnotation(raw: unknown, pageFallback: number): Annotation | null {
 
   const normalized: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    normalized[normalizeFieldKey(k)] = v;
+    normalized[canonicalFieldKey(k)] = v;
   }
 
   const text = typeof normalized.text === "string" ? normalized.text : "";

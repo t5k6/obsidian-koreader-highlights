@@ -170,8 +170,10 @@ export class TemplateManager implements SettingsObserver {
   }
 
   /**
-   * Purely gets a compiled version of the current template as a Result.
-   * Performs no logging or fallbacks. Caches the compiled function on success.
+   * Gets a compiled version of the current template as a Result.
+   * Caches the compiled function on success. Validation warnings (for example
+   * unknown template variables) are logged once per compilation; they never
+   * fail the import.
    */
   public async getCompiledTemplateResult(): Promise<Result<CompiledTemplate, TemplateFailure>> {
     const cacheKey = this.cacheKey();
@@ -180,6 +182,11 @@ export class TemplateManager implements SettingsObserver {
 
     const rawResult = await this.loadTemplateResult();
     if (isErr(rawResult)) return rawResult;
+
+    const validation = engineValidate(rawResult.value);
+    for (const warning of validation.warnings) {
+      this.log.warn(warning);
+    }
 
     const compiledFn = compileTemplate(rawResult.value, {
       cache: this.filterPipelineCache,

@@ -40,6 +40,18 @@ export interface Annotation {
   drawer?: DrawerType;
   pos0?: string | PositionObject;
   pos1?: string | PositionObject;
+  /**
+   * Extraction-only context for grouped markers. A rendered group writes one
+   * marker per annotation followed by a single rendered block, so individual
+   * texts cannot be reconstructed from the block. Duplicate analysis uses this
+   * to check that every incoming text still appears in the rendered group.
+   * Never persisted and ignored by marker creation.
+   */
+  group?: {
+    text: string;
+    note?: string;
+    size: number;
+  };
 }
 
 // --- Database Related ---
@@ -183,7 +195,7 @@ export interface KoreaderHighlightImporterSettings {
   allowedFileTypes: string[];
   highlightsFolder: string;
   logToFile: boolean;
-  logLevel: 0 | 1 | 2 | 3; // 0=None, 1=Info, 2=Warn, 3=Error
+  logLevel: 0 | 1 | 2 | 3; // 0=None, 1=Error, 2=Warn, 3=Info
   logsFolder: string;
   enableFullDuplicateCheck: boolean;
   fileNameTemplate: string;
@@ -235,6 +247,8 @@ export interface DuplicateMatch {
   matchType: "exact" | "updated" | "divergent";
   newHighlights: number;
   modifiedHighlights: number;
+  /** Highlights in the note that the incoming export no longer contains. */
+  removedHighlights?: number;
   luaMetadata: LuaMetadata;
   /** UID currently assigned to the existing file (from cache), if present. */
   expectedUid?: string;
@@ -319,6 +333,41 @@ export interface TemplateData {
  * Keep in sync with TemplateData keys.
  */
 export type TemplateDataKey = keyof TemplateData;
+
+/**
+ * Runtime list of every supported template variable. Kept next to
+ * `TemplateData` so adding a key without listing it here is a type error
+ * (see the exhaustiveness guard below). Used by `validateTemplate` to warn
+ * about typos and unsupported variables instead of silently rendering "".
+ */
+export const TEMPLATE_VARIABLE_KEYS = [
+  "highlight",
+  "highlightPlain",
+  "chapter",
+  "pageno",
+  "pageref",
+  "isFirstInChapter",
+  "note",
+  "notes",
+  "date",
+  "time",
+  "randomHex",
+  "localeDate",
+  "dailyNoteLink",
+  "color",
+  "drawer",
+  "khlBg",
+  "khlFg",
+  "callout",
+] as const satisfies readonly TemplateDataKey[];
+
+// Compile-time guard: if a key is added to `TemplateData` but not to
+// `TEMPLATE_VARIABLE_KEYS`, `_AssertAllTemplateDataKeysListed` fails to satisfy
+// `never` and the build breaks.
+type _MissingTemplateDataKeys = Exclude<TemplateDataKey, (typeof TEMPLATE_VARIABLE_KEYS)[number]>;
+type _AssertNever<T extends never> = T;
+type _AssertAllTemplateDataKeysListed = _AssertNever<_MissingTemplateDataKeys>;
+
 /**
  * Readonly variant consumers should accept.
  */

@@ -59,6 +59,17 @@ export const SQL_SOURCE = {
              COALESCE(last_success_ts, 0) DESC,
              COALESCE(last_processed_mtime, 0) DESC
     LIMIT 1`,
+  UPSERT_SOURCE_IDENTIFIER: `
+    INSERT INTO source_identifier(source_path,scheme,value) VALUES(?,?,?)
+    ON CONFLICT(source_path,scheme,value) DO NOTHING
+  `,
+  DELETE_SOURCE_IDENTIFIERS: `DELETE FROM source_identifier WHERE source_path = ?`,
+  SELECT_SOURCES_BY_IDENTIFIER: `
+    SELECT DISTINCT s.source_path, s.book_key
+    FROM source_identifier i
+    JOIN import_source s ON s.source_path = i.source_path
+    WHERE i.scheme = ? AND i.value = ?
+  `,
 };
 
 // Define parameter types for each SQL query
@@ -85,6 +96,9 @@ type UpsertImportSourceFailureParams = [string, number, number, string];
 type DeleteImportSourceByPathParams = [string];
 type ClearAllImportSourcesParams = [];
 type LatestSourceForBookParams = [string];
+type UpsertSourceIdentifierParams = [string, string, string];
+type DeleteSourceIdentifiersParams = [string];
+type SelectSourcesByIdentifierParams = [string, string];
 
 // Type-safe query builders
 export const QueryBuilders = {
@@ -174,6 +188,21 @@ export const QueryBuilders = {
     sql: SQL_SOURCE.LATEST_SOURCE_FOR_BOOK,
     params: [bookKey] as LatestSourceForBookParams,
   }),
+
+  upsertSourceIdentifier: (sourcePath: string, scheme: string, value: string) => ({
+    sql: SQL_SOURCE.UPSERT_SOURCE_IDENTIFIER,
+    params: [sourcePath, scheme, value] as UpsertSourceIdentifierParams,
+  }),
+
+  deleteSourceIdentifiers: (sourcePath: string) => ({
+    sql: SQL_SOURCE.DELETE_SOURCE_IDENTIFIERS,
+    params: [sourcePath] as DeleteSourceIdentifiersParams,
+  }),
+
+  selectSourcesByIdentifier: (scheme: string, value: string) => ({
+    sql: SQL_SOURCE.SELECT_SOURCES_BY_IDENTIFIER,
+    params: [scheme, value] as SelectSourcesByIdentifierParams,
+  }),
 } as const;
 
 /**
@@ -230,6 +259,11 @@ export const RowMappers = {
   vaultPath: (row: Record<string, unknown>) => row.vault_path as string,
 
   sourcePath: (row: Record<string, unknown>) => row.source_path as string,
+
+  sourceBookKey: (row: Record<string, unknown>) => ({
+    source_path: row.source_path as string,
+    book_key: (row.book_key ?? null) as string | null,
+  }),
 
   importSource: (row: Record<string, unknown>) => {
     return ImportSourceRowSchema.parse(row);

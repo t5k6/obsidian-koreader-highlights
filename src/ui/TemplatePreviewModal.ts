@@ -8,7 +8,7 @@ import {
   type TextAreaComponent,
 } from "obsidian";
 import { isTFile } from "src/lib/obsidian/typeguards";
-import { compile, renderGroup } from "src/lib/templateCore";
+import { compile, renderGroup, validateTemplate } from "src/lib/templateCore";
 import type { TemplateManager } from "src/services/parsing/TemplateManager";
 import { createButtonRow, focusFirstIn, setupDialog } from "src/ui/utils/modalComponents";
 import type { Annotation, TemplateDefinition } from "../types";
@@ -40,6 +40,7 @@ export class TemplatePreviewModal extends PromiseModal<boolean> {
 
   private editorComponent!: TextAreaComponent;
   private previewEl!: HTMLElement;
+  private validationEl!: HTMLElement;
   private debouncedRefresh: (() => void) & { cancel: () => void };
   private renderGeneration = 0;
   /**
@@ -113,6 +114,10 @@ export class TemplatePreviewModal extends PromiseModal<boolean> {
 
     editorSetting.settingEl.addClass("koreader-template-editor-setting");
 
+    // Validation feedback (unknown variables, missing required vars) so a
+    // template never fails silently. Warnings do not block saving/importing.
+    this.validationEl = editorPane.createDiv({ cls: "koreader-template-validation" });
+
     // Right Pane: Preview
     const previewPane = mainContainer.createDiv({
       cls: "koreader-preview-pane",
@@ -184,9 +189,33 @@ export class TemplatePreviewModal extends PromiseModal<boolean> {
     new Notice("Changes have been reverted.");
   }
 
+  private renderValidation(): void {
+    if (!this.validationEl) return;
+
+    const { errors, warnings } = validateTemplate(this.editableContent);
+    const sections: string[] = [];
+
+    if (errors.length > 0) {
+      sections.push("This template will be rejected at import:", ...errors.map((e) => `• ${e}`));
+    }
+    if (warnings.length > 0) {
+      sections.push("Warnings (the template still imports):", ...warnings.map((w) => `• ${w}`));
+    }
+
+    this.validationEl.empty();
+    this.validationEl.removeClass("mod-error");
+    this.validationEl.removeClass("mod-warning");
+    if (sections.length === 0) return;
+
+    this.validationEl.addClass(errors.length > 0 ? "mod-error" : "mod-warning");
+    this.validationEl.setText(sections.join("\n"));
+  }
+
   private async refreshPreview(): Promise<void> {
     // If onOpen hasn't run correctly, avoid throwing from preview updates.
     if (!this.previewEl) return;
+
+    this.renderValidation();
 
     const generation = ++this.renderGeneration;
 

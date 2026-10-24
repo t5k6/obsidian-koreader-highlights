@@ -114,32 +114,32 @@ export async function sha256HexAsync(
 
 /**
  * Asynchronously computes a SHA-1 hash of an ArrayBuffer, returning a Result.
- * Prefers the Web Crypto API (`crypto.subtle`) if available, falling back to a non-cryptographic hash.
+ * Prefers the Web Crypto API (`crypto.subtle`) and falls back to Node.js crypto.
  * This is the preferred method for hashing in potentially browser-like environments.
  *
  * @returns A `Result` containing the hex string on success, or an `Error` on failure.
  */
 export async function sha1HexOfBuffer(buf: ArrayBuffer): Promise<Result<string, Error>> {
-  try {
-    const cryptoObj: Crypto | undefined = (globalThis as any)?.crypto;
-    if (cryptoObj?.subtle?.digest) {
+  const cryptoObj: Crypto | undefined = (globalThis as any)?.crypto;
+  if (cryptoObj?.subtle?.digest) {
+    try {
       const out = await cryptoObj.subtle.digest("SHA-1", buf);
       const bytes = new Uint8Array(out);
       const hex = Array.from(bytes)
         .map((b) => b.toString(16).padStart(2, "0"))
         .join("");
       return ok(hex);
+    } catch (_e) {
+      // Fall through to Node.js crypto instead of failing outright.
     }
-  } catch (_e) {
-    return err(new Error("Hashing failed"));
   }
-  // Fallback: non-cryptographic quick hash (best effort in environments w/o subtle.crypto)
-  const bytes = new Uint8Array(buf);
-  let h = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    h = ((h << 5) - h + bytes[i]!) | 0;
+  // Never degrade to a non-cryptographic hash for integrity checks: collisions
+  // would be silently accepted as "verified".
+  try {
+    return ok(createHash("sha1").update(new Uint8Array(buf)).digest("hex"));
+  } catch (e) {
+    return err(e instanceof Error ? e : new Error("SHA-1 hashing unavailable"));
   }
-  return ok(h.toString(16));
 }
 
 /**

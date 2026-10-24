@@ -1,4 +1,4 @@
-import { throwIfAborted } from "src/lib/concurrency/cancellation";
+import { isAbortError, throwIfAborted } from "src/lib/concurrency/cancellation";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
 import { timed } from "src/lib/core/timing";
 import type { AppFailure } from "src/lib/errors/types";
@@ -36,12 +36,15 @@ export async function executeImportPlan(
       const prepared = prepareNoteCreation(lua, bodyResult.value, io.settings);
 
       const creationResult = await timed("Create", () =>
-        io.persistence.createNoteAtomically({
-          folderPath: prepared.targetFolder,
-          baseStem: prepared.baseStem,
-          content: prepared.content,
-          signal: opts?.signal,
-        }),
+        io.persistence.createNoteAtomically(
+          {
+            folderPath: prepared.targetFolder,
+            baseStem: prepared.baseStem,
+            content: prepared.content,
+            signal: opts?.signal,
+          },
+          io.held,
+        ),
       );
 
       if (isErr(creationResult)) {
@@ -76,6 +79,7 @@ export async function executeImportPlan(
         },
         undefined,
         opts,
+        io.held,
       );
 
       if (isErr(result)) {
@@ -96,12 +100,15 @@ export async function executeImportPlan(
         const prepared = prepareNoteCreation(ctx.luaMetadata!, bodyResult.value, io.settings);
 
         const created = await timed("Create", () =>
-          io.persistence.createNoteAtomically({
-            folderPath: prepared.targetFolder,
-            baseStem: prepared.baseStem,
-            content: prepared.content,
-            signal: opts?.signal,
-          }),
+          io.persistence.createNoteAtomically(
+            {
+              folderPath: prepared.targetFolder,
+              baseStem: prepared.baseStem,
+              content: prepared.content,
+              signal: opts?.signal,
+            },
+            io.held,
+          ),
         );
 
         if (isErr(created)) {
@@ -164,6 +171,8 @@ async function renderNoteBody(
     });
     return ok(rendered);
   } catch (e: any) {
+    // Cancellation is not a template failure: let the caller's abort handling see it.
+    if (isAbortError(e)) throw e;
     io.log.error("Failed to render note body with unexpected error", {
       title: lua.docProps.title,
       error: e,

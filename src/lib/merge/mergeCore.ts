@@ -1,6 +1,12 @@
+import { diffPatch } from "node-diff3";
 import { err, ok, type Result } from "src/lib/core/result";
 import type { DuplicateMatch, KoreaderHighlightImporterSettings } from "src/types";
 import { formatConflictRegions, performDiff3 } from "./diffCore";
+
+type Patch = {
+  buffer1: { offset: number; length: number; chunk: unknown[] };
+  buffer2: { offset: number; length: number; chunk: unknown[] };
+};
 
 export type MergeStrategy = "auto-merge" | "prompt-user" | "direct-replace" | "direct-merge";
 
@@ -102,4 +108,22 @@ export function mergeNoteBodies(
   }
 
   return result;
+}
+
+/**
+ * Returns the `baseBody` chunks that `incomingBody` deleted outright.
+ *
+ * A replacement (both sides non-empty for the same range) is not a deletion and
+ * is left to the 3-way merge, which surfaces it as a conflict when the local
+ * side changed too. An empty incoming body is handled by the safety heuristic
+ * above and is never treated as a bulk deletion.
+ */
+export function findUpstreamDeletions(baseBody: string, incomingBody: string): string[] {
+  if (!baseBody || incomingBody.trim() === "") return [];
+
+  const patches = diffPatch(baseBody.split("\n"), incomingBody.split("\n")) as Patch[];
+  return patches
+    .filter((patch) => patch.buffer1.length > 0 && patch.buffer2.length === 0)
+    .map((patch) => patch.buffer1.chunk.join("\n"))
+    .filter((chunk) => chunk.trim() !== "");
 }

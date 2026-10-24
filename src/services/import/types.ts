@@ -1,4 +1,5 @@
 import type { App, TFile } from "obsidian";
+import type { HeldLocks } from "src/lib/concurrency";
 import type { Result } from "src/lib/core/result";
 import type { ParseFailure } from "src/lib/errors/types";
 import type { Diagnostic } from "src/lib/parsing/luaParser";
@@ -113,6 +114,13 @@ export type PlannerIO = Pick<ImportIO, "fs" | "index" | "dupFinder" | "settings"
 export type ExecutorIO = Pick<
   ImportIO,
   "app" | "fs" | "templateManager" | "mergeHandler" | "persistence" | "settings" | "log"
->;
+> & {
+  /**
+   * The token of the enclosing section (`book:` during import, `EMPTY_HELD` for
+   * a direct call). Forwarded as `parent` to every nested acquisition so the
+   * `book:` → `note:` / `create:` order is asserted instead of assumed.
+   */
+  held: HeldLocks;
+};
 
 export type PreFlightIO = Pick<ImportIO, "device">;

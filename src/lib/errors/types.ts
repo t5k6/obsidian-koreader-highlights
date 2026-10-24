@@ -205,7 +205,6 @@ export function formatAppFailure(err: AppFailure): string {
     case "READ_FAILED":
     case "WRITE_FAILED":
     case "INTEGRITY_FAILED":
-      return "Operation failed";
     case "CAPABILITY_UNAVAILABLE":
     case "TARGET_FILE_MISSING":
     case "SNAPSHOT_MISSING":

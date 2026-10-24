@@ -1,7 +1,6 @@
 # KOReader Highlights Importer — Architecture (v1.4.6)
 
 This document explains how the plugin is structured, why it is structured that way, and how to work within this architecture safely.
-
 - [1. Mission & Guiding Principles](#1-mission--guiding-principles)
 - [2. Architectural Paradigm: Stateful Shell, Functional Core](#2-architectural-paradigm-stateful-shell-functional-core)
 - [3. Code Structure & Dependency Rules](#3-code-structure--dependency-rules)
@@ -32,21 +31,20 @@ This document explains how the plugin is structured, why it is structured that w
 The primary mission of the KOReader Highlights Importer plugin is to provide a powerful and, above all, **safe** tool for synchronizing reading highlights into Obsidian.
 
 Every architectural decision is weighed against these non‑negotiable principles:
-
 1. **Data Integrity is Paramount**
    The plugin must **never** silently lose or corrupt user data. This drives:
    - The `kohl-uid` system
    - Atomic snapshotting
    - 3‑way merge logic
    - **Strict Schema Validation**: Using `Zod` to enforce data invariants at the boundaries of Core and Shell.
-   When unsure, we surface a clear conflict instead of guessing.
+     When unsure, we surface a clear conflict instead of guessing.
 
 2. **Graceful Degradation & Resilience**
    The plugin must function in restrictive environments (sandboxed vaults, read‑only file systems, unusual platforms). When I/O fails, we:
    - Handle the error explicitly
    - Inform the user
    - Keep the rest of the plugin functional
-   This favors reactive error handling over complex proactive capability probing.
+     This favors reactive error handling over complex proactive capability probing.
 
 3. **Performance at Scale**
    Large libraries must remain fast and responsive. This justifies:
@@ -78,7 +76,6 @@ We use a strict **Stateful Shell, Functional Core** design. This separation is c
 The **Shell** is the outer layer. It owns all side effects and integration points.
 
 **Responsibilities**
-
 - Handling user commands and plugin lifecycle (`main.ts`, `CommandManager`)
 - Rendering UI (modals, settings tab, status bar)
 - All file I/O (`FileSystemService`, Obsidian `app.vault`)
@@ -88,7 +85,6 @@ The **Shell** is the outer layer. It owns all side effects and integration point
 - Coordination/orchestration of pure logic
 
 **Examples**
-
 - `ImportService`
 - `CommandManager`
 - `FileSystemService`
@@ -102,7 +98,6 @@ The **Shell** is the outer layer. It owns all side effects and integration point
 The **Core** is the inner layer. It consists of **pure**, deterministic functions and data structures — plus reusable **infrastructure utilities** that are stateful but framework‑agnostic.
 
 **Pure Responsibilities**
-
 - Parsing KOReader / Lua data
 - Transforming annotations into Markdown
 - Generating and merging frontmatter
@@ -113,18 +108,15 @@ The **Core** is the inner layer. It consists of **pure**, deterministic function
 **Infrastructure Utilities**
 
 The `lib/` directory also contains reusable infrastructure that is stateful (not purely functional) but framework‑agnostic. These are acceptable in `lib/` because they have no dependency on Obsidian or the Shell:
-
 - `lib/concurrency/` — Concurrency primitives (`Mutex`, `KeyedQueue`, `runPool`) that manage internal state for safe parallelism
 - `lib/cache/CacheManager` — Centralized cache registry with create/clear/invalidation operations
 
 **Properties**
-
 - No direct Obsidian APIs (boundaries enforced via minimal interfaces like `Logger` and `FileAdapter`)
 - No direct file I/O, UI, or global plugin state
 - Pure functions cause no side effects; infrastructure utilities encapsulate their state internally
 
 **Examples — Pure**
-
 - `src/lib/templateCore.ts`
 - `src/lib/frontmatter.ts`
 - `src/lib/merge/mergeCore.ts`
@@ -133,9 +125,7 @@ The `lib/` directory also contains reusable infrastructure that is stateful (not
 - `src/lib/errors/*`
 
 **Examples — Infrastructure**
-
-- `src/lib/concurrency/Mutex.ts`
-- `src/lib/concurrency/KeyedQueue.ts`
+- `src/lib/concurrency/concurrency.ts` (`Mutex`, `KeyedQueue`)
 - `src/lib/cache/CacheManager.ts`
 
 A Core function may transform annotation data into Markdown, but **never** writes files or shows a `Notice`. The Shell calls it and performs side effects.
@@ -186,7 +176,7 @@ The repository layout encodes the architecture.
 - `ui/` (**Stateful Shell**)
   Obsidian-specific UI components:
   - Settings tab (refactored into composable sections in `ui/settings/`)
-  - Modals (`BaseModal`, `DuplicateModal`, `InteractionModal`, `ProgressModal`, `RestoreBackupModal`, `FrontmatterFieldModal`, `TemplatePreviewModal`)
+  - Modals (`PromiseModal` (shared base), `DuplicateModal`, `InteractionModal`, `ProgressModal`, `RestoreBackupModal`, `FrontmatterFieldModal`, `TemplatePreviewModal`)
   - Status bar manager
   - Suggestion components
   - Progress and action utilities (`ui/utils/`)
@@ -197,7 +187,6 @@ The repository layout encodes the architecture.
 ### 3.2 Allowed Dependencies (Layering Rules)
 
 To keep the architecture enforceable and reviewable:
-
 - `lib/*`
   - **May depend on:** other `lib/*` modules.
   - **Must not depend on:** `services/*`, `ui/*`, `core/`, or concrete Obsidian plugin objects.
@@ -222,7 +211,6 @@ This section gives concrete guidance for contributors.
 ### 4.1 Adding New Behavior
 
 When implementing a new feature:
-
 1. **Put pure logic in `lib/`**
    - Parsing, transformations, decisions: implement as pure functions.
    - Use existing `Result` and `AppFailure` patterns if failures are predictable.
@@ -245,7 +233,7 @@ When implementing a new feature:
    - Never bypass `IndexCoordinator` for index reads/writes.
 
 6. **Use the shared concurrency primitives**
-   - Use `KeyedQueue` for per‑resource mutations.
+   - Use `LockManager` (`locks.withKey` / `locks.withKeys`) for per‑resource mutations.
    - Use `runPool` for scalable parallelism.
    - Avoid ad‑hoc concurrency patterns unless justified.
 
@@ -257,7 +245,6 @@ When implementing a new feature:
 ### 4.2 Changing Existing Behavior
 
 Before changing behavior:
-
 - Identify whether you are in Shell or Core.
 - Preserve the separation: if pure logic is leaking Obsidian specifics, refactor.
 - If a change impacts UIDs, snapshots, or the index, treat it as high risk, and:
@@ -274,7 +261,6 @@ We distinguish **predictable failures** from **bugs** and treat them differently
 ### 5.1 Predictable Failures
 
 Examples:
-
 - File not found
 - Malformed or partial data
 - Unavailable network drive
@@ -285,7 +271,6 @@ These are **not** bugs. They are valid states that must be represented and handl
 ### 5.2 Unexpected Exceptions (Bugs)
 
 Examples:
-
 - Programming errors (null dereference, impossible branch)
 - Corrupt internal invariants
 - Catastrophic environment issues where continuation is unsafe
@@ -295,13 +280,11 @@ These indicate defects and may legitimately `throw`.
 ### 5.3 The Result Type
 
 Defined in `src/lib/core/result.ts`:
-
 - `Result<T, E>` is either:
   - `Ok<T>` — success with value
   - `Err<E>` — failure with structured error
 
 Usage rules:
-
 1. Functions in **Core** and **Services** that can fail predictably **must** return `Result<T, AppFailure>`.
 2. They **must not `throw`** for predictable conditions (missing file, invalid user input, etc.).
 3. Utility helpers (`isOk`, `isErr`, `unwrapOr`, etc.) are preferred over ad‑hoc patterns.
@@ -309,13 +292,11 @@ Usage rules:
 ### 5.4 AppFailure
 
 Defined under `src/lib/errors/` as a discriminated union:
-
 - Each failure has:
   - A `kind` string (e.g. `"NotFound"`, `"ParseError"`, `"DeviceUnavailable"`)
   - Context fields (e.g. `path`, `bookKey`, `reason`) for logging and debugging.
 
 Guidelines:
-
 - Add new `kind`s thoughtfully and document them.
 - Avoid generic catch‑all errors with no context.
 - Do not log in `lib/*`; the Shell is responsible for consuming `AppFailure`:
@@ -335,32 +316,37 @@ Guidelines:
 
 The concurrency model is designed for **predictability**, **safety**, and **performance at scale**.
 
-### 6.1 Serialization for Safety — KeyedQueue
+### 6.1 Serialization for Safety — `LockManager`
 
 Operations that mutate a single logical resource must be serialized:
-
 - Note file content
 - Snapshots for a specific `kohl-uid`
 - Index entries for a given book/note
+- `data.json` / plugin settings
+- Raw vault paths and directory creation
 
-We use `KeyedQueue` to enforce:
+All of it goes through **one injected `LockManager`** (`src/lib/concurrency/LockManager.ts`) built on a single `KeyedQueue`:
+- All tasks for the same key run sequentially, across every service.
+- Keys are namespaced (`book:`, `ui:`, `plugin-data:`, `note:`, `snapshot:`, `vault:`, `create:`, `probe:`, `dir:`) and acquired in one documented order (outer → inner). `ui:` and `dir:` are leaves.
+- `withKeys` reserves every key synchronously before awaiting, so a multi-key section cannot interleave with a single-key waiter.
+- A `HeldLocks` token records what the current section holds. Public methods acquire; `*Locked(held, …)` methods assume the caller already did and assert ownership.
 
-- All tasks for the same key run sequentially.
-- Prevents race conditions and corrupted writes.
+**Rules:**
+1. **Never create a `KeyedQueue`.** Use `LockManager` (`locks.withKey` / `locks.withKeys`). The architecture test `tests/architecture/lockDiscipline.test.ts` enforces this.
+2. **Never call a locking method from inside a lock.** Call the `*Locked` variant instead; re-acquiring a held key throws `LockOrderError`.
+3. **Every acquisition passes a `parent`.** Top-level callers pass `EMPTY_HELD`; nested callers pass the token they hold, so a missed forwarding is a type error (and a runtime order/ownership assertion in dev builds).
+4. Do not bypass the manager when multiple paths can touch the same resource.
 
-**Rule:**
-If you are mutating something identified by a path, UID, or similar key, route it through a keyed queue.
+**Stall detection is the production safety net.** The order/leaf/ownership assertions are compiled out when the bundle is built with `NODE_ENV=production`, so a re-entrant acquisition would hang with no error. `LockManager` therefore arms a per-waiter timer in production builds (default `5000 ms`), and `registerServices` injects a `LoggingService`-scoped `Logger` so the report — waiting key, the keys the waiting task already holds (a waiting key that appears in that list is a re-entrant hang), wait time, call-site — lands in the debug log. Tests and dev builds leave the detector off by default (assertions already report the same bug loudly); pass `stallWarnMs` explicitly to arm it, and `onStall` to collect reports.
 
 ### 6.2 Parallelism for Performance — runPool
 
 I/O‑bound work that can be safely parallelized uses `runPool`:
-
 - Scanning vault files during index rebuild
 - Evaluating duplicate candidates
 - Other fan‑out tasks over large sets
 
 `runPool` provides:
-
 - Bounded concurrency
 - Streaming results (`Result` objects)
 - Shared, battle‑tested semantics
@@ -370,10 +356,11 @@ Use `runPool` instead of ad‑hoc `Promise.all` with hand‑rolled limits.
 
 ### 6.3 Concurrency Invariants
 
-- Do not bypass `KeyedQueue` when multiple paths can touch the same resource.
+- Do not bypass `LockManager` when multiple paths can touch the same resource.
 - Do not introduce new concurrency primitives without:
   - Clear justification
   - Documentation in this section (or a reference)
+- `Mutex` is allowed only inside `ConcurrentDatabase` (non-keyed sql.js access). Its callbacks must never acquire a `LockManager` key; DB initialization happens before the mutex, so the two domains cannot invert.
 
 ---
 
@@ -384,7 +371,6 @@ The "Chain of Trust" ensures a durable link between:
 **KOReader Book → Obsidian Note → UID → Snapshot History → Index**
 
 High‑level flow for a merge with local edits:
-
 1. KOReader data is parsed into structured annotations.
 2. An existing note is resolved using:
    - `IndexCoordinator` queries
@@ -397,6 +383,7 @@ High‑level flow for a merge with local edits:
      - Base: last snapshot
      - Local: current note content
      - Remote: new highlights
+   - A highlight deleted in KOReader is a _clean_ deletion for diff3, so it is not dropped: it is carried in a delimited `Removed in KOReader` section (`lib/merge/removedSection.ts`). That section is excluded from the diff3 input and from annotation classification, so repeated imports stay idempotent; deleting the section is the user's opt-out (issue #24).
 5. `FileSystemService`:
    - Applies the merged content atomically
 6. `NotePersistenceService`:
@@ -468,8 +455,7 @@ Note file paths are volatile. Safe merging requires a stable identity and a know
 **Solution**
 `NotePersistenceService` centralizes identity and history around the **`kohl-uid`** — a stable, path‑independent identity stored in every note's frontmatter. (See [kohl_uid.md](./kohl_uid.md) for the full report on how it is used and why it is needed.)
 
-Internally it is a thin **facade** over four sub-stores in `src/services/vault/persistence/`: `IdentityStore`, `SnapshotStore`, `BackupStore`, and `NoteWriter`. All stores share a single `KeyedQueue` so `file:` and `snapshot:` lock keys serialize across store boundaries.
-
+Internally it is a thin **facade** over four sub-stores in `src/services/vault/persistence/`: `IdentityStore`, `SnapshotStore`, `BackupStore`, and `NoteWriter`. All stores share the injected `LockManager`, so `note:` and `snapshot:` lock keys serialize across store boundaries.
 1. **Identity (`kohl-uid`)**
    - An **RFC 4122 UUID v4**, generated from `crypto.getRandomValues` by `lib/core/uidRules.ts` and stored in frontmatter under `KOHL_UID_KEY` (`src/constants.ts`).
    - **Canonicalized on every read**: `lib/core/uidRules.ts` normalizes values via `normalizeUid()` (trim + lowercase + validate), so whitespace/case variants resolve to the same identity, snapshot filename, and lock key.
@@ -500,7 +486,6 @@ Internally it is a thin **facade** over four sub-stores in `src/services/vault/p
 - **Migrate** — `1.3.0-rename-snapshots-to-uid` renames legacy path‑hash snapshots to `<uid>.md`; `1.4.5-embed-uid-in-legacy-backup-filenames` embeds UIDs into legacy backup filenames.
 
 **Key Files**
-
 - `src/services/vault/NotePersistenceService.ts` — facade / UID-snapshot authority
 - `src/services/vault/persistence/IdentityStore.ts` — UID read/assign/reassign
 - `src/services/vault/persistence/SnapshotStore.ts` — snapshot write/read/GC keyed by UID
@@ -523,7 +508,6 @@ Internally it is a thin **facade** over four sub-stores in `src/services/vault/p
 
 **Solution**
 Two-phase parsing strategy in `src/lib/parsing/luaParser.ts`:
-
 1. **Fast Pre-Check: `hasAnnotations()`**
    - Regex-based detection of annotation tables
    - 10-50x faster than full parsing
@@ -571,21 +555,19 @@ Before merging, `MergeHandler`:
 ### 8.4 IndexCoordinator & the Resilient Index
 
 **Problem**
-
 - Full‑vault scans are slow.
 - We must efficiently detect changes and duplicates.
 
 **Solution**
 
 Persistent SQLite index (`index.db`) with two primary roles:
-
 1. **IndexDatabase (State Machine)**
-   - Manages physical DB file using `ConcurrentDatabase` (sqlite.js).
+   - Manages physical DB file using `ConcurrentDatabase` (sql.js).
    - Uses `Zod` schemas (`src/services/vault/index/schema.ts`) to validate data before persistence.
    - Gracefully falls back to in‑memory DB if:
      - File is corrupt
      - File system is read‑only
-   - Coordinates non‑blocking background rebuild via `ParallelIndexProcessor`.
+   - Coordinates non‑blocking background rebuild internally (`runRebuild`), tracked via `IndexDatabase.trackRebuild()`.
 
 2. **IndexCoordinator (Orchestrator)**
    - Public API for all index interactions.
@@ -596,12 +578,10 @@ Persistent SQLite index (`index.db`) with two primary roles:
    - Delegates low‑level operations to `IndexDatabase`.
 
 **Key Files**
-
 - `src/services/vault/index/IndexCoordinator.ts`
 - `src/services/vault/index/IndexDatabase.ts`
 - `src/lib/database/queryBuilders.ts` — Type-safe query builders and row mappers (used by `IndexRepository`)
 - `src/services/vault/index/IndexRepository.ts` — Consolidated data-access layer consuming `queryBuilders` and `IndexDatabase` (moved from `lib/database/` to `services/` per architectural audit)
-- `src/services/vault/ParallelIndexProcessor.ts`
 - `src/services/SqlJsManager.ts`
 
 ### 8.5 ImportService: The Import Facade
@@ -613,10 +593,9 @@ Import involves parsing, I/O, indexing, merging, and user feedback. Inlining thi
 
 `ImportService` is a Shell‑level facade that separates a **pure decision kernel** from **I/O-orchestrating Shell functions**:
 
-#### Pure Decision Kernel (`lib/`-level)
+#### Pure Decision Kernel
 
-These functions take plain data and return plain data — no I/O, no Obsidian APIs, no side effects:
-
+These functions take plain data and return plain data — no I/O, no Obsidian APIs, no side effects. `parseLuaMetadata`, `enrichWithStatistics`, and `determineImportAction` are pure functions living in `src/services/import/importPlanner.ts`; `shouldProcess` lives in `src/lib/importDecision.ts`:
 - **`parseLuaMetadata(luaContent, sdrPath)`** — Parses Lua content into structured `LuaMetadata`, accumulates diagnostics, and applies a title fallback from the filename.
 - **`enrichWithStatistics(meta, stats)`** — Merges KOReader statistics (reading progress, sessions) into the metadata.
 - **`determineImportAction(data, settings)`** — Synchronous decision function that examines the gathered import context (stats, match confidence, stale-location checks) and returns an `ImportPlan` — one of `CREATE`, `MERGE`, `SKIP`, `AWAIT_USER_CHOICE`, or `AWAIT_STALE_LOCATION_CONFIRM`.
@@ -625,7 +604,6 @@ These functions take plain data and return plain data — no I/O, no Obsidian AP
 #### I/O-Orchestrating Shell Functions (`services/import/`)
 
 These functions consume I/O ports injected via `PlannerIO` / `ExecutorIO` and are **not pure** — they perform async file I/O, database queries, and vault mutations.
-
 - **`planImport(initial, io, degradedScanCache)`** — Implemented in `src/services/import/importPlanner.ts`.
   - Uses injected ports (`io.fs`, `io.index`, `io.dupFinder`, `io.settings`) to:
     - Stat the metadata file
@@ -644,9 +622,8 @@ These functions consume I/O ports injected via `PlannerIO` / `ExecutorIO` and ar
 #### Orchestration (Shell) — `ImportService`
 
 `ImportService` (in `src/services/import/ImportService.ts`) wires the pipeline:
-
 - Constructs `PlannerIO` / `ExecutorIO` from its injected dependencies
-- Runs per-book pipelines through a `KeyedQueue` for serialization
+- Runs per-book pipelines under `LockManager` `book:` keys for serialization
 - Handles user-interaction plan kinds (`AWAIT_STALE_LOCATION_CONFIRM` via `InteractionService.confirmStaleLocation`, `AWAIT_USER_CHOICE` via `InteractionService.confirm`)
 - Coordinates parallel execution via `runPool` with bounded concurrency
 - Manages progress UI, summary notices, and automatic snapshot GC
@@ -665,12 +642,13 @@ KOReader metadata may refer to a book that already has an existing note in the v
 
 **Solution**
 `DuplicateFinder` implements a **priority-based multi-strategy** approach to match incoming KOReader books against existing vault notes:
-
 1. **Direct Filename Probe** (fastest) — Checks for expected filenames derived from title/author combinations.
-2. **Strong Identifiers** — Uses UUID, Calibre ID, ISBN, or ASIN from KOReader `doc_props` when present.
-3. **Unique MD5** — If the KOReader statistics DB reports a unique MD5 hash for the book, use it as identity.
+2. **Unique MD5** — If the KOReader statistics DB reports a unique MD5 hash for the book, use it as identity.
+3. **Strong Identifiers** — UUID, Calibre ID, ISBN, and ASIN from KOReader `doc_props`, normalized by `getNormalizedStrongIdentifiers()` (`lib/metadata/identity.ts`: only Bookland-prefixed (978/979), checksum-valid ISBN-13 values are accepted — valid ISBN-10 is converted to ISBN-13 — `urn:uuid:` prefixes are stripped, and ASIN/AMAZON/MOBI-ASIN canonicalize to one `asin` scheme) and looked up in the `source_identifier` table (schema v4, which also canonicalizes any legacy ASIN-family scheme rows). Ambiguous hits — identifiers resolving to multiple distinct books — abstain and fall through. Requires a ready index: identifiers are not stored in note frontmatter, so the step is skipped in degraded mode.
 4. **Index Lookup** — Queries the SQLite index by normalized book key (`author::title`).
 5. **Degraded Vault Scan** (fallback) — Scans the vault with bounded timeout, matching by frontmatter or filename heuristics.
+
+Identifiers are recorded per import source on every successful import (`recordImportSuccess` → `source_identifier`, replace semantics; omitted values preserve previously recorded ones, an empty list clears them). Rows created before schema v4 gain identifiers lazily on the book's next import. Identifiers live only in the index: a background rebuild preserves them with the `import_source` rows, but a Full Reset or in-memory fallback drops them until each book is re-imported. Implemented as plan A7 (`docs/plans/2026-10-20-remaining-improvement-plan.md`).
 
 Once candidates are found, `DuplicateFinder` classifies the match type:
 - `exact` — No new or modified highlights
@@ -689,27 +667,26 @@ The plugin exposes many user-facing commands (import, scan, convert, reset, etc.
 
 **Solution**
 `CommandManager` centralizes all Obsidian command definitions and provides standardized execution patterns:
-
 - **Command Registration** — Returns `Command[]` array registered by `main.ts`
 - **Error Handling** — Uses `notifyCmd()` helper that pipes all operations through `notifyOnError` for consistent Notice display
 - **Cancellation** — Detects `AbortError` for graceful cancellation handling
 - **Preparation** — `prepareExecution()` ensures scan path availability before any command runs
 
 **Implemented Commands**
-| Command | Purpose |
-|---|---|
-| Import Highlights | Main import flow |
-| Force Re-scan and Import | Clear caches + import |
-| Scan for Highlights | Report generation without import |
-| Convert Comment Style | Batch KOHL marker conversion |
-| Clear Caches | In-memory cache invalidation |
-| Refresh Current Note | Single-file re-import |
-| Finalize Note | Remove tracking comments |
-| Cleanup Completed Books | Batch finalization |
-| Restore from Backup | Snapshot-based restore modal |
-| Full Reset | Delete index + reload plugin |
-| Re-check Capabilities | Filesystem writability probe |
-| Cleanup Orphaned Data | Stale snapshot removal |
+| Command                  | Purpose                          |
+| ------------------------ | -------------------------------- |
+| Import Highlights        | Main import flow                 |
+| Force Re-scan and Import | Clear caches + import            |
+| Scan for Highlights      | Report generation without import |
+| Convert Comment Style    | Batch KOHL marker conversion     |
+| Clear Caches             | In-memory cache invalidation     |
+| Refresh Current Note     | Single-file re-import            |
+| Finalize Note            | Remove tracking comments         |
+| Cleanup Completed Books  | Batch finalization               |
+| Restore from Backup      | Snapshot-based restore modal     |
+| Full Reset               | Delete index + reload plugin     |
+| Re-check Capabilities    | Filesystem writability probe     |
+| Cleanup Orphaned Data    | Stale snapshot removal           |
 
 **Key Files**
 - `src/services/command/CommandManager.ts`
@@ -721,7 +698,6 @@ Users need control over how highlights are formatted into Markdown notes, with s
 
 **Solution**
 The template system uses a compiled-template approach:
-
 1. **Built-in Templates** — Bundled as JSON (via esbuild `define`) and loaded at runtime. Includes templates like `default`, `compact`, `academic`, `power-user`, and `colorer-callout`.
 2. **Custom Templates** — User-provided `.md` files in the vault, loaded via `FileSystemService`. Frontmatter in the template file provides metadata (description).
 3. **Compilation & Caching** — Template strings are compiled to functions and cached using `CacheManager` with LRU eviction. Caches invalidate when template files are modified or deleted.
@@ -739,8 +715,7 @@ Editing notes in Obsidian requires careful handling of concurrent modifications,
 
 **Solution**
 `NoteEditorService` provides a safe, atomic edit-parse-write cycle:
-
-- **KeyedQueue Serialization** — All edits to the same file path are serialized via `KeyedQueue`
+- **LockManager Serialization** — All edits to the same file path are serialized via the injected `LockManager` (`note:` keys)
 - **Concurrent Modification Detection** — Checks file mtime before writing; aborts if another process modified the file
 - **Before/After Hooks** — Extensible hooks for pre-write validation and post-write side effects
 - **Fast Frontmatter Edits** — `editFrontmatter()` uses Obsidian's own `app.fileManager.processFrontMatter` for in-place YAML updates
@@ -757,7 +732,6 @@ Scanning large vaults for book metadata requires memory-efficient iteration and 
 
 **Solution**
 `VaultBookScanner` provides a **streaming-first** approach to vault scanning:
-
 - **Async Generator** — `scanBooks()` yields results as they're processed via `AsyncIterable<ScanItem>`, allowing memory-efficient processing
 - **Bounded Concurrency** — Uses `runPool` with optimal concurrency for parallel metadata extraction
 - **Convenience Collection** — `scanAllMetadata()` collects results into arrays for smaller datasets
@@ -774,7 +748,6 @@ KOReader metadata comes in multiple formats (Lua doc_props, statistics DB, user-
 
 **Solution**
 The metadata subsystem provides a complete pipeline for reading, normalizing, merging, and formatting book metadata:
-
 1. **Normalization Pipeline** (`normalizer.ts`)
    - `normalizeBookMetadata(raw)` — Converts raw Lua metadata to canonical `NormalizedMetadata`
    - `normalizeFrontmatter(fm)` — Parses existing YAML frontmatter back to normalized form
@@ -809,7 +782,6 @@ The metadata subsystem provides a complete pipeline for reading, normalizing, me
 ### 8.12 DeviceService & Heuristic Discovery
 
 **Problem**
-
 - KOReader `statistics.sqlite3` location varies across devices and OS configurations.
 - The relevant KOReader base directory may be several levels up from the SDR folder structure.
 - Full disk scans are too slow and brittle.
@@ -901,7 +873,7 @@ The architecture has evolved through real failures, performance constraints, and
 - **Index Abstraction**
   - `IndexCoordinator` is the sole public facade for index operations.
 - **Concurrency Primitives**
-  - Use of `KeyedQueue` and `runPool` for safety and scalability.
+  - Use of `LockManager` (over a single `KeyedQueue`) and `runPool` for safety and scalability.
 
 Changes to these require strong justification, migration planning, and documentation updates.
 

@@ -1,6 +1,12 @@
 import type { TFile } from "obsidian";
-import type { KeyedQueue } from "src/lib/concurrency";
-import { getOptimalConcurrency, runPool } from "src/lib/concurrency";
+import {
+  EMPTY_HELD,
+  getOptimalConcurrency,
+  type HeldLocks,
+  LockKeys,
+  type LockManager,
+  runPool,
+} from "src/lib/concurrency";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
 import { normalizeUid } from "src/lib/core/uidRules";
 import type { AppFailure } from "src/lib/errors/types";
@@ -33,16 +39,19 @@ export class SnapshotStore {
   constructor(
     private readonly fs: FileSystemService,
     loggingService: LoggingService,
-    private readonly queue: KeyedQueue,
+    private readonly locks: LockManager,
     private readonly vaultScanner: VaultBookScanner,
   ) {
     this.log = loggingService.scoped("SnapshotStore");
     this.snapshotDir = this.fs.joinPluginDataPath("snapshots");
   }
 
-  private withSnapshotLock<T>(uid: string, task: () => Promise<T>): Promise<T> {
-    const key = `snapshot:${uid}`;
-    return this.queue.run(key, task);
+  private withSnapshotLock<T>(
+    uid: string,
+    task: (held: HeldLocks) => Promise<T>,
+    parent: HeldLocks,
+  ): Promise<T> {
+    return this.locks.withKey(LockKeys.snapshot(uid), task, parent);
   }
 
   /**
@@ -55,8 +64,9 @@ export class SnapshotStore {
     content: string,
     warnings: Warnings,
     failureMessage: string,
+    parent: HeldLocks,
   ): Promise<boolean> {
-    const snapshotResult = await this.createFromContent(uid, content, file.path);
+    const snapshotResult = await this.createFromContent(uid, content, file.path, parent);
     if (isErr(snapshotResult)) {
       warnings.add("SNAPSHOT_FAILED", failureMessage);
       return false;
@@ -68,8 +78,9 @@ export class SnapshotStore {
     uid: string,
     content: string,
     vaultPath?: string,
+    parent: HeldLocks = EMPTY_HELD,
   ): Promise<Result<void, AppFailure>> {
-    return this.createSnapshotCore(null, uid, async () => content, vaultPath);
+    return this.createSnapshotCore(null, uid, async () => content, vaultPath, parent);
   }
 
   public async readById(uid: string): Promise<Result<string, AppFailure>> {
@@ -82,38 +93,42 @@ export class SnapshotStore {
   ): Promise<Result<void, AppFailure>> {
     const legacyPath = legacySnapshotPathFor(this.snapshotDir, file.path);
 
-    return this.withSnapshotLock(uid, async () => {
-      const legacyExistsRes = await this.fs.vaultExists(legacyPath);
-      if (isErr(legacyExistsRes) || !legacyExistsRes.value) {
-        return ok(undefined);
-      }
+    return this.withSnapshotLock(
+      uid,
+      async (held) => {
+        const legacyExistsRes = await this.fs.vaultExists(legacyPath);
+        if (isErr(legacyExistsRes) || !legacyExistsRes.value) {
+          return ok(undefined);
+        }
 
-      // If a snapshot for the UID already exists, just remove legacy and exit.
-      if (await this.exists(uid)) {
+        // If a snapshot for the UID already exists, just remove legacy and exit.
+        if (await this.exists(uid)) {
+          const rm = await this.fs.removeVaultPath(legacyPath);
+          if (isErr(rm)) {
+            this.log.warn(`Failed to remove legacy snapshot at ${legacyPath}`, rm.error);
+          }
+          return ok(undefined);
+        }
+
+        const readRes = await this.fs.readVaultText(legacyPath);
+        if (isErr(readRes)) {
+          return err(snapshotErrors.readFailed(`Failed to read legacy snapshot`, readRes.error));
+        }
+
+        const writeRes = await this.writeLocked(held, uid, readRes.value);
+        if (isErr(writeRes)) {
+          return writeRes;
+        }
+
         const rm = await this.fs.removeVaultPath(legacyPath);
         if (isErr(rm)) {
           this.log.warn(`Failed to remove legacy snapshot at ${legacyPath}`, rm.error);
         }
+
         return ok(undefined);
-      }
-
-      const readRes = await this.fs.readVaultText(legacyPath);
-      if (isErr(readRes)) {
-        return err(snapshotErrors.readFailed(`Failed to read legacy snapshot`, readRes.error));
-      }
-
-      const writeRes = await this.write(uid, readRes.value);
-      if (isErr(writeRes)) {
-        return writeRes;
-      }
-
-      const rm = await this.fs.removeVaultPath(legacyPath);
-      if (isErr(rm)) {
-        this.log.warn(`Failed to remove legacy snapshot at ${legacyPath}`, rm.error);
-      }
-
-      return ok(undefined);
-    });
+      },
+      EMPTY_HELD,
+    );
   }
 
   public async exists(uid: string): Promise<boolean> {
@@ -152,7 +167,25 @@ export class SnapshotStore {
     uid: string,
     body: string,
     vaultPath?: string,
+    parent: HeldLocks = EMPTY_HELD,
   ): Promise<Result<void, AppFailure>> {
+    return this.withSnapshotLock(
+      uid,
+      (held) => this.writeLocked(held, uid, body, vaultPath),
+      parent,
+    );
+  }
+
+  /**
+   * The body of {@link write}, for callers that already hold `snapshot:<uid>`.
+   */
+  public async writeLocked(
+    held: HeldLocks,
+    uid: string,
+    body: string,
+    vaultPath?: string,
+  ): Promise<Result<void, AppFailure>> {
+    held.assertHolds(LockKeys.snapshot(uid), "SnapshotStore.writeLocked");
     const path = snapshotPathForUid(this.snapshotDir, uid).fullPath;
     const hash = computeSnapshotHash(body);
     const content = composeSnapshotContent(hash, body, {
@@ -160,7 +193,7 @@ export class SnapshotStore {
       vaultPath,
       createdAt: Date.now(),
     });
-    const writeResult = await notifyOnFsError(this.fs.writeVaultTextAtomic(path, content), {
+    const writeResult = await notifyOnFsError(this.fs.writeVaultTextAtomic(path, content, held), {
       onceKey: "snapshotsWritable",
     });
     return isErr(writeResult)
@@ -170,7 +203,18 @@ export class SnapshotStore {
       : ok(undefined);
   }
 
-  public async remove(uid: string): Promise<Result<void, AppFailure>> {
+  public async remove(
+    uid: string,
+    parent: HeldLocks = EMPTY_HELD,
+  ): Promise<Result<void, AppFailure>> {
+    return this.withSnapshotLock(uid, (held) => this.removeLocked(held, uid), parent);
+  }
+
+  /**
+   * The body of {@link remove}, for callers that already hold `snapshot:<uid>`.
+   */
+  public async removeLocked(held: HeldLocks, uid: string): Promise<Result<void, AppFailure>> {
+    held.assertHolds(LockKeys.snapshot(uid), "SnapshotStore.removeLocked");
     const path = snapshotPathForUid(this.snapshotDir, uid).fullPath;
     const res = await this.fs.removeVaultPath(path);
     return isErr(res)
@@ -182,23 +226,30 @@ export class SnapshotStore {
     targetFile: TFile | null,
     uid: string,
     contentProvider: () => Promise<string>,
-    vaultPath?: string,
+    vaultPath: string | undefined,
+    parent: HeldLocks,
   ): Promise<Result<void, AppFailure>> {
     if (!uid) {
       return err(snapshotErrors.uidMissing("Cannot create snapshot with empty UID."));
     }
 
-    return this.withSnapshotLock(uid, async () => {
-      try {
-        const content = await contentProvider();
-        const path = vaultPath ?? targetFile?.path;
-        return this.write(uid, content, path);
-      } catch (e) {
-        const path = targetFile?.path ?? `UID ${uid}`;
-        this.log.error(`Failed to get content for snapshot of ${path}`, e);
-        return err(snapshotErrors.readFailed(`Failed to read content for snapshot of ${path}`, e));
-      }
-    });
+    return this.withSnapshotLock(
+      uid,
+      async (held) => {
+        try {
+          const content = await contentProvider();
+          const path = vaultPath ?? targetFile?.path;
+          return this.writeLocked(held, uid, content, path);
+        } catch (e) {
+          const path = targetFile?.path ?? `UID ${uid}`;
+          this.log.error(`Failed to get content for snapshot of ${path}`, e);
+          return err(
+            snapshotErrors.readFailed(`Failed to read content for snapshot of ${path}`, e),
+          );
+        }
+      },
+      parent,
+    );
   }
 
   public async collectOrphanedSnapshots(highlightsFolder: string): Promise<{

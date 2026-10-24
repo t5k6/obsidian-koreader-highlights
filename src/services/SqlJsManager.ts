@@ -1,12 +1,13 @@
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
 import { SQLITE_WASM } from "src/binaries/sql-wasm-base64";
-import { INDEX_DB_VERSION } from "src/constants";
 import { asyncLazy } from "src/lib/concurrency";
 import { err, isErr, ok, type Result } from "src/lib/core/result";
 import type { AppFailure } from "src/lib/errors/types";
+import { Pathing } from "src/lib/pathing";
 import type { Disposable } from "src/types";
 import type { FileSystemService } from "./FileSystemService";
 import type { LoggingService } from "./LoggingService";
+import { CURRENT_DB_VERSION } from "./vault/index/schema";
 
 export interface OpenDbOptions {
   schemaSql?: string; // Run when a new file is created
@@ -98,14 +99,14 @@ export class SqlJsManager implements Disposable {
 
       // Bootstrap brand new databases atomically with schema and version
       if (!bytes) {
-        this.log.info(`Creating new DB with schema v${INDEX_DB_VERSION} at: ${filePath}`);
+        this.log.info(`Creating new DB with schema v${CURRENT_DB_VERSION} at: ${filePath}`);
         db.run("BEGIN;");
         try {
           if (options.schemaSql) {
             db.run(options.schemaSql);
           }
           // Stamp the new database with the current schema version
-          db.run(`PRAGMA user_version = ${INDEX_DB_VERSION};`);
+          db.run(`PRAGMA user_version = ${CURRENT_DB_VERSION};`);
           db.run("COMMIT;");
           this.setDirty(filePath, true);
         } catch (e) {
@@ -156,13 +157,14 @@ export class SqlJsManager implements Disposable {
     const copy = data.slice();
     const buffer = copy.buffer;
 
-    if (isAbsolutePath(filePath)) {
+    if (Pathing.isAbsolutePath(filePath)) {
       const w = await this.fsService.writeBinaryAuto(filePath, new Uint8Array(buffer));
       if (isErr(w)) {
         this.log.error(`Failed to persist database: ${filePath}`, w.error);
         return err(w.error);
       }
     } else {
+      // Vault-relative databases need the atomic adapter write.
       const w = await this.fsService.writeVaultBinaryAtomic(filePath, new Uint8Array(buffer));
       if (isErr(w)) {
         this.log.error(`Failed to persist database: ${filePath}`, w.error);
@@ -223,9 +225,4 @@ export class SqlJsManager implements Disposable {
 
     this.getSqlJsLazy = asyncLazy<SqlJsStatic>(() => this.createSqlJsInstance());
   }
-}
-
-/** Checks if a path is absolute in a platform-agnostic way (no Node.js dependency). */
-function isAbsolutePath(p: string): boolean {
-  return p.startsWith("/") || /^[A-Za-z]:[/\\]/.test(p);
 }

@@ -13,6 +13,7 @@ import { StatusBarManager } from "src/ui/StatusBarManager";
 import { DIContainer } from "./core/DIContainer";
 import { registerServices } from "./core/registerServices";
 import { SETTINGS_TOKEN } from "./core/tokens";
+import { LockManager } from "./lib/concurrency/LockManager";
 import { DEFAULT_SETTINGS } from "./lib/core/settingsSchema";
 import { type AppResult, formatError } from "./lib/errors/types";
 import { isTFile, isTFolder } from "./lib/obsidian/typeguards";
@@ -128,7 +129,8 @@ export default class KoreaderImporterPlugin extends Plugin {
   private async initPersistenceAndMigrations(): Promise<void> {
     const fs = this.diContainer.resolve<FileSystemService>(FileSystemService);
     this.loggingService.setFileSystem(fs);
-    this.dataStore = new PluginDataStore(this, fs, this.loggingService);
+    const locks = this.diContainer.resolve<LockManager>(LockManager);
+    this.dataStore = new PluginDataStore(this, fs, this.loggingService, locks);
 
     this.migrationManager = new MigrationManager(
       this.app,

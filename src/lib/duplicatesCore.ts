@@ -7,6 +7,12 @@ import { Pathing } from "./pathing";
 export type DuplicateCounts = {
   newHighlights: number;
   modifiedHighlights: number;
+  /**
+   * Highlights present in the existing note but absent from the incoming export.
+   * A removal-only change must not be classified `exact`, or the import is
+   * skipped and the stale highlight stays forever (issue #24).
+   */
+  removedHighlights: number;
   matchType: DuplicateMatch["matchType"];
 };
 
@@ -69,8 +75,9 @@ export function isPotentialMatch(
 export function classifyMatchType(
   newCount: number,
   modifiedCount: number,
+  removedCount = 0,
 ): DuplicateMatch["matchType"] {
-  if (newCount === 0 && modifiedCount === 0) return "exact";
+  if (newCount === 0 && modifiedCount === 0 && removedCount === 0) return "exact";
   if (modifiedCount > 0) return "divergent";
   return "updated";
 }
@@ -93,10 +100,31 @@ export function analyzeAnnotations(
 
     if (!prev) {
       newCount++;
+    } else if (prev.group && prev.group.size > 1) {
+      // A rendered group has one block for several annotations. Require each
+      // incoming text/note to still occur inside that block; a changed word
+      // breaks the match while template scaffolding does not.
+      //
+      // Check raw emptiness before keying: empty values carry no evidence, and
+      // toMatchKey maps punctuation-only input to the sentinel "untitled".
+      const renderedText = (prev.group.text ?? "").trim();
+      const renderedNote = (prev.group.note ?? "").trim();
+      const incText = (n.text ?? "").trim();
+      const incNote = (n.note ?? "").trim();
+      const textOk =
+        renderedText === "" ||
+        incText === "" ||
+        Pathing.toMatchKey(renderedText).includes(Pathing.toMatchKey(incText));
+      const noteOk =
+        renderedNote === "" ||
+        incNote === "" ||
+        Pathing.toMatchKey(renderedNote).includes(Pathing.toMatchKey(incNote));
+      if (!textOk || !noteOk) {
+        modifiedCount++;
+      }
     } else {
       const prevNormText = Pathing.normalizeWhitespace(prev.text ?? "").toLowerCase();
       const incNormText = Pathing.normalizeWhitespace(n.text ?? "").toLowerCase();
-
       const prevNormNote = Pathing.normalizeWhitespace(prev.note ?? "").toLowerCase();
       const incNormNote = Pathing.normalizeWhitespace(n.note ?? "").toLowerCase();
 
@@ -106,10 +134,17 @@ export function analyzeAnnotations(
     }
   }
 
+  const incomingKeys = new Set(incoming.map((annotation) => getHighlightKey(annotation)));
+  let removedCount = 0;
+  for (const key of byKey.keys()) {
+    if (!incomingKeys.has(key)) removedCount++;
+  }
+
   return {
     newHighlights: newCount,
     modifiedHighlights: modifiedCount,
-    matchType: classifyMatchType(newCount, modifiedCount),
+    removedHighlights: removedCount,
+    matchType: classifyMatchType(newCount, modifiedCount, removedCount),
   };
 }
 
@@ -191,7 +226,7 @@ export function createDuplicateMatch(
   canMergeSafely: boolean,
   expectedUid?: string,
 ): DuplicateMatch {
-  const { newHighlights, modifiedHighlights, matchType } = analyzeAnnotations(
+  const { newHighlights, modifiedHighlights, removedHighlights, matchType } = analyzeAnnotations(
     existingAnnotations,
     newAnnotations,
   );
@@ -200,6 +235,7 @@ export function createDuplicateMatch(
     matchType,
     newHighlights,
     modifiedHighlights,
+    removedHighlights,
     luaMetadata,
     expectedUid,
     canMergeSafely,

@@ -77,6 +77,29 @@ export const MIGRATIONS: { version: number; sql: string }[] = [
     END;
   `,
   },
+  // v4 strong identifiers per import source (plan A7).
+  // Unreleased: table creation and ASIN-family canonicalization are combined
+  // in one step. The public release (1c88692, v1.4.5) is at v3 and no build
+  // ever shipped an intermediate split, so every DB upgrades v3 -> v4 once.
+  // The rename statements are a no-op on fresh upgrades and self-heal any
+  // sub-v4 DB holding alias rows; INSERT OR IGNORE + DELETE dedupes against
+  // rows already stored under 'asin'.
+  {
+    version: 4,
+    sql: `
+    CREATE TABLE IF NOT EXISTS source_identifier(
+      source_path TEXT NOT NULL REFERENCES import_source(source_path) ON DELETE CASCADE,
+      scheme      TEXT NOT NULL,
+      value       TEXT NOT NULL,
+      PRIMARY KEY (source_path, scheme, value)
+    );
+    CREATE INDEX IF NOT EXISTS idx_source_identifier_lookup ON source_identifier(scheme, value);
+    INSERT OR IGNORE INTO source_identifier(source_path, scheme, value)
+      SELECT source_path, 'asin', value FROM source_identifier
+      WHERE scheme IN ('mobi-asin', 'amazon');
+    DELETE FROM source_identifier WHERE scheme IN ('mobi-asin', 'amazon');
+  `,
+  },
 ];
 
 // Derive DDL from migrations - ensures no drift between DDL and migrations

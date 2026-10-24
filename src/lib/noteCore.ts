@@ -27,7 +27,15 @@ import { deepEqual } from "./core/objectUtils";
 import { err, isErr, ok, type Result } from "./core/result";
 import type { ParseFailure } from "./errors/types";
 import { FRONTMATTER_REGEX, parseFrontmatter } from "./frontmatter";
-import { mergeNoteBodies } from "./merge/mergeCore";
+import { findUpstreamDeletions, mergeNoteBodies } from "./merge/mergeCore";
+import {
+  collectMarkerIds,
+  extractRemovedSection,
+  filterCarriedChunks,
+  joinWithRemovedSection,
+  stripRemovedPlaceholder,
+  toMergeBody,
+} from "./merge/removedSection";
 import { formatForDisplay } from "./metadata/formatter";
 import { buildBookKey } from "./metadata/identity";
 import {
@@ -291,11 +299,42 @@ export function prepareForMerge(params: {
   }
 
   const updater: NoteUpdater = (currentDoc: NoteDoc) => {
+    // A highlight removed in KOReader is a *clean* deletion for diff3 when the
+    // note body was not edited locally: the block (and any note on it) would be
+    // dropped without a conflict or a prompt (issue #24). Keep such blocks in a
+    // dedicated section instead. The section is excluded from the merge itself
+    // so it never fights with the incoming body, and it is carried forward
+    // verbatim so repeated imports stay idempotent.
+    const currentParts = extractRemovedSection(currentDoc.body);
+    const incomingIds = collectMarkerIds(incomingBody);
+    const baseMergeBody = toMergeBody(baseDoc.value.body);
+    const currentMergeBody = toMergeBody(currentDoc.body);
+
     const { mergedBody, hasConflict } = mergeNoteBodies(
-      baseDoc.value.body,
-      currentDoc.body,
+      baseMergeBody,
+      currentMergeBody,
       incomingBody,
     );
+
+    const mergedIds = collectMarkerIds(mergedBody);
+    const detectedChunks = findUpstreamDeletions(baseMergeBody, incomingBody)
+      .map((chunk) => stripRemovedPlaceholder(chunk))
+      .filter((chunk) => chunk !== "")
+      // Only keep content the user has not already deleted or rewritten. When
+      // the block was edited locally, diff3 already preserved it in a conflict.
+      .filter((chunk) => currentParts.body.includes(chunk))
+      // A conflict callout already carries the block; appending it again would
+      // duplicate the highlight.
+      .filter((chunk) => {
+        for (const id of collectMarkerIds(chunk)) {
+          if (mergedIds.has(id)) return false;
+        }
+        return true;
+      });
+
+    const carriedChunks = filterCarriedChunks(currentParts.chunks, incomingIds);
+    const preservedChunks = [...new Set([...carriedChunks, ...detectedChunks])];
+    const finalBody = joinWithRemovedSection(stripRemovedPlaceholder(mergedBody), preservedChunks);
 
     const currentMeta = normalizeFrontmatter(currentDoc.frontmatter);
     const newMeta = normalizeBookMetadata(lua);
@@ -309,7 +348,7 @@ export function prepareForMerge(params: {
       (displayFm as any)[KOHL_UID_KEY] = currentDoc.frontmatter[KOHL_UID_KEY];
     }
 
-    return { frontmatter: displayFm, body: mergedBody };
+    return { frontmatter: displayFm, body: finalBody };
   };
 
   if (diagnostics) {

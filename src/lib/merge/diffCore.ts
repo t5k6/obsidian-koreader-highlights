@@ -2,20 +2,9 @@ import { diff3Merge, type MergeRegion } from "node-diff3";
 import { getAnnotationComparator, getHighlightKey } from "src/lib/formatting/formatUtils";
 import type { Annotation, HighlightSortOrder } from "src/types";
 
-// Extend node-diff3's MergeRegion type to include the ok and conflict properties
-declare module "node-diff3" {
-  interface MergeRegion<T> {
-    ok?: T[];
-    conflict?: {
-      a: T[];
-      aIndex: number;
-      b: T[];
-      bIndex: number;
-      o: T[];
-      oIndex: number;
-    };
-  }
-}
+// node-diff3 >= 4 types MergeRegion as a discriminated union that already carries
+// `ok` / `conflict`, so the previous `declare module` augmentation is gone (it now
+// collided with the library's own declaration: TS2300 Duplicate identifier).
 
 export function performDiff3(ours: string, base: string, theirs: string): MergeRegion<string>[] {
   return diff3Merge(ours.split("\n"), base.split("\n"), theirs.split("\n"));

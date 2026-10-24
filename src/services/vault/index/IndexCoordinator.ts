@@ -34,7 +34,8 @@ export class IndexCoordinator implements SettingsObserver {
   private persistIndexDebounced!: Debouncer<[], void>;
   public debouncedHandleMetadataChange!: Debouncer<[TFile, string, CachedMetadata], void>;
 
-  private readonly recentlyImportedPaths = new Set<string>();
+  private readonly recentlyImportedPaths = new Map<string, number>();
+  private static readonly RECENT_IMPORT_TTL_MS = 3000;
   /** Synchronous in-memory mirror of all tracked KOReader note vault paths. */
   public readonly trackedNotePaths = new Set<string>();
   private readonly trackedPathsListeners = new Set<() => void>();
@@ -268,7 +269,27 @@ export class IndexCoordinator implements SettingsObserver {
   }
 
   private shouldSkipMetadataUpdate(path: string): boolean {
-    return this.recentlyImportedPaths.has(path);
+    const expiresAt = this.recentlyImportedPaths.get(path);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= Date.now()) {
+      this.recentlyImportedPaths.delete(path);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Mark a path as recently imported using lazy expiry instead of one timer per
+   * import (large imports used to schedule hundreds of un-cancellable timers).
+   */
+  private markRecentlyImported(path: string): void {
+    const now = Date.now();
+    if (this.recentlyImportedPaths.size > 1000) {
+      for (const [trackedPath, expiresAt] of this.recentlyImportedPaths) {
+        if (expiresAt <= now) this.recentlyImportedPaths.delete(trackedPath);
+      }
+    }
+    this.recentlyImportedPaths.set(path, now + IndexCoordinator.RECENT_IMPORT_TTL_MS);
   }
 
   private async _handleMetadataChange(
@@ -352,6 +373,7 @@ export class IndexCoordinator implements SettingsObserver {
     vaultPath?: string | null;
     title?: string;
     authors?: string;
+    identifiers?: readonly { scheme: string; value: string }[] | null;
   }): Promise<void> {
     await this.indexRepo.recordImportSuccess(params);
 
@@ -361,12 +383,8 @@ export class IndexCoordinator implements SettingsObserver {
 
     if (params.vaultPath) {
       this.touchTrackedPath(params.vaultPath, true);
-      this.recentlyImportedPaths.add(params.vaultPath);
-      // TTL of 3000ms to guard against redundant metadata updates triggered by the import itself,
-      // providing resilience under slow or bursty environments.
-      setTimeout(() => {
-        this.recentlyImportedPaths.delete(params.vaultPath!);
-      }, 3000);
+      // TTL guards against redundant metadata updates triggered by the import itself.
+      this.markRecentlyImported(params.vaultPath);
     }
   }
 
@@ -380,6 +398,7 @@ export class IndexCoordinator implements SettingsObserver {
     vaultPath?: string | null;
     title?: string;
     authors?: string;
+    identifiers?: readonly { scheme: string; value: string }[] | null;
   }): Promise<AppResult<void>> {
     return wrapResult(
       async () => {
@@ -391,10 +410,7 @@ export class IndexCoordinator implements SettingsObserver {
 
         if (params.vaultPath) {
           this.touchTrackedPath(params.vaultPath, true);
-          this.recentlyImportedPaths.add(params.vaultPath);
-          setTimeout(() => {
-            this.recentlyImportedPaths.delete(params.vaultPath!);
-          }, 3000);
+          this.markRecentlyImported(params.vaultPath);
         }
       },
       (e) =>
@@ -507,6 +523,14 @@ export class IndexCoordinator implements SettingsObserver {
   ): Promise<Array<{ source_path: string; book_key: string | null; md5: string | null }>> {
     await this.indexDb.whenReady();
     return this.indexRepo.getImportSourcesByMd5(md5);
+  }
+
+  public async getImportSourcesByIdentifier(
+    scheme: string,
+    value: string,
+  ): Promise<Array<{ source_path: string; book_key: string | null }>> {
+    await this.indexDb.whenReady();
+    return this.indexRepo.getImportSourcesByIdentifier(scheme, value);
   }
 
   public async deleteIndexFile(): Promise<void> {

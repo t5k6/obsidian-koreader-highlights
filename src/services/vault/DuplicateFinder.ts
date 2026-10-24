@@ -8,7 +8,12 @@ import {
   isPotentialMatch,
   sortDuplicateMatches,
 } from "src/lib/duplicatesCore";
-import { buildBookKey, isUniqueMd5 } from "src/lib/metadata/identity";
+import { stripRemovedSections } from "src/lib/merge/removedSection";
+import {
+  buildBookKey,
+  getNormalizedStrongIdentifiers,
+  isUniqueMd5,
+} from "src/lib/metadata/identity";
 import { isTFile, isTFolder } from "src/lib/obsidian/typeguards";
 import { extractHighlightsAuto } from "src/lib/parsing/highlightExtractor";
 import { Pathing } from "src/lib/pathing";
@@ -85,10 +90,23 @@ export class DuplicateFinder implements SettingsObserver {
       }
     }
 
-    // Priority 4: Index lookup by normalized book key
+    // Index availability gates both the identifier and book-key lookups.
     const useIndex =
       this.localIndexService.isReady() && !this.localIndexService.isRebuildingIndex();
 
+    // Priority 3: Strong identifiers (UUID, Calibre ID, ISBN, ASIN) via the index
+    if (useIndex) {
+      const identifierCandidates = await this._findViaStrongIdentifiers(luaMetadata);
+      if (identifierCandidates.length > 0) {
+        const match = await this._findAndAnalyzeBest(identifierCandidates, luaMetadata);
+        if (match) {
+          this.log.info(`Found duplicate match via strong identifier: ${match.file.path}`);
+          return { match, confidence: "full" };
+        }
+      }
+    }
+
+    // Priority 4: Index lookup by normalized book key
     if (useIndex) {
       const indexCandidates = await this._findViaIndex(bookKey);
       if (indexCandidates.length > 0) {
@@ -164,8 +182,11 @@ export class DuplicateFinder implements SettingsObserver {
     luaMetadata: LuaMetadata,
   ): Promise<DuplicateMatch> {
     const parsed = await this.noteEditorService.parseFile(file);
+    // Preserved "Removed in KOReader" blocks are intentionally outside the
+    // merge identity: they are no longer in the export, so counting them as
+    // removals on every import would keep re-prompting forever.
     const existingHighlights = parsed.ok
-      ? extractHighlightsAuto(parsed.value.body).annotations
+      ? extractHighlightsAuto(stripRemovedSections(parsed.value.body)).annotations
       : [];
     const expectedUid = this.persistence.tryGetId(file);
     const snapRes = expectedUid ? await this.persistence.readSnapshotById(expectedUid) : null;
@@ -253,6 +274,36 @@ export class DuplicateFinder implements SettingsObserver {
       return paths.map((p) => this.vault.getAbstractFileByPath(p)).filter(isTFile);
     } catch (e) {
       this.log.warn("Index query failed", e);
+      return [];
+    }
+  }
+
+  /**
+   * Find existing notes via strong identifiers recorded in the index (plan A7).
+   * Abstains when the identifiers resolve to multiple distinct books — an
+   * ambiguous identity falls through to the remaining chain instead of guessing.
+   * Requires the index: identifiers are not stored in note frontmatter, so there
+   * is nothing to match against in degraded-scan mode.
+   */
+  private async _findViaStrongIdentifiers(luaMetadata: LuaMetadata): Promise<TFile[]> {
+    try {
+      const identifiers = getNormalizedStrongIdentifiers(luaMetadata.docProps);
+      if (identifiers.length === 0) return [];
+
+      const bookKeys = new Set<string>();
+      for (const id of identifiers) {
+        const rows = await this.localIndexService.getImportSourcesByIdentifier(id.scheme, id.value);
+        for (const row of rows) {
+          if (row.book_key) bookKeys.add(row.book_key);
+        }
+      }
+      if (bookKeys.size !== 1) return [];
+
+      const [bookKey] = [...bookKeys];
+      const paths = await this.localIndexService.findExistingBookFiles(bookKey);
+      return paths.map((p) => this.vault.getAbstractFileByPath(p)).filter(isTFile);
+    } catch (e) {
+      this.log.warn("Strong-identifier lookup failed", e);
       return [];
     }
   }

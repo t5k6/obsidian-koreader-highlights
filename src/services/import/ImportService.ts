@@ -1,10 +1,16 @@
 import { type App, Notice, type TFile } from "obsidian";
-import { getOptimalConcurrency, runPool } from "src/lib/concurrency";
+import {
+  EMPTY_HELD,
+  getOptimalConcurrency,
+  type HeldLocks,
+  LockKeys,
+  type LockManager,
+  runPool,
+} from "src/lib/concurrency";
 import { isAbortError, throwIfAborted } from "src/lib/concurrency/cancellation";
-import { KeyedQueue } from "src/lib/concurrency/concurrency";
 import { isErr } from "src/lib/core/result";
 import { formatAppFailure } from "src/lib/errors/types";
-import { buildBookKey } from "src/lib/metadata/identity";
+import { buildBookKey, getNormalizedStrongIdentifiers } from "src/lib/metadata/identity";
 import type { Diagnostic } from "src/lib/parsing/luaParser";
 import { Pathing } from "src/lib/pathing";
 import type KoreaderImporterPlugin from "src/main";
@@ -29,7 +35,7 @@ import type {
 } from "src/services/interaction/InteractionService";
 import { withProgress } from "src/services/interaction/progress";
 import type { IndexCoordinator } from "src/services/vault/index/IndexCoordinator";
-import { type LuaMetadata, Summary } from "src/types";
+import { type DuplicateMatch, type LuaMetadata, Summary } from "src/types";
 import type { FileSystemService } from "../FileSystemService";
 import type { LoggingService } from "../LoggingService";
 import type { NoteEditorService } from "../parsing/NoteEditorService";
@@ -40,11 +46,11 @@ import type { NotePersistenceService } from "../vault/NotePersistenceService";
 
 export class ImportService {
   private readonly log;
-  private readonly bookPipelineQueue = new KeyedQueue();
   private staleLocationCache: {
     choice: StaleLocationDecision;
     applyToAll: boolean;
   } | null = null;
+  private loggedEmptyBookKey = false;
 
   constructor(
     private readonly app: App,
@@ -59,6 +65,7 @@ export class ImportService {
     private readonly templateManager: TemplateManager,
     private readonly mergeHandler: MergeHandler,
     private readonly interactionService: InteractionService,
+    private readonly locks: LockManager,
   ) {
     this.log = this.loggingService.scoped("ImportService");
   }
@@ -101,7 +108,7 @@ export class ImportService {
     };
   }
 
-  private buildExecutorIO(): ExecutorIO {
+  private buildExecutorIO(held: HeldLocks): ExecutorIO {
     return {
       app: this.app,
       fs: this.fs,
@@ -110,6 +117,7 @@ export class ImportService {
       persistence: this.persistence,
       settings: this.plugin.settings,
       log: this.loggingService,
+      held,
     };
   }
   public plan(
@@ -130,9 +138,10 @@ export class ImportService {
   public execute(
     plan: ImportPlan,
     ctx: ImportContext,
-    opts?: { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal; held?: HeldLocks },
   ): Promise<ExecResult> {
-    return executeImportPlan(plan, ctx, this.buildExecutorIO(), opts);
+    const { signal, held = EMPTY_HELD } = opts ?? {};
+    return executeImportPlan(plan, ctx, this.buildExecutorIO(held), { signal });
   }
 
   // --- Orchestration Logic ---
@@ -149,6 +158,9 @@ export class ImportService {
         vaultPath: exec.file?.path ?? null,
         title: ctx.luaMetadata?.docProps.title ?? undefined,
         authors: ctx.luaMetadata?.docProps.authors ?? undefined,
+        identifiers: ctx.luaMetadata
+          ? getNormalizedStrongIdentifiers(ctx.luaMetadata.docProps)
+          : null,
       });
     } catch (e) {
       this.log.warn("Failed to record import success", e);
@@ -405,7 +417,17 @@ export class ImportService {
         ) ?? null,
     };
 
-    const bookKey = buildBookKey(enrichedMeta.docProps);
+    const rawBookKey = buildBookKey(enrichedMeta.docProps);
+    // `LockKeys.book("")` throws. `buildBookKey` can return "" for malformed
+    // metadata (known issue A5); fall back to the metadata path so two
+    // malformed books never share a key, and say so once per run.
+    const bookKey = rawBookKey.trim() ? rawBookKey : initialCtx.metadataPath;
+    if (!rawBookKey.trim() && !this.loggedEmptyBookKey) {
+      this.loggedEmptyBookKey = true;
+      this.log.warn(
+        `Empty book key for ${initialCtx.metadataPath}; serialising on the metadata path instead.`,
+      );
+    }
 
     // Log diagnostics
     parseDiagnostics.forEach((d: Diagnostic) => {
@@ -414,110 +436,122 @@ export class ImportService {
       else this.log.info(d.message);
     });
 
-    return this.bookPipelineQueue.run(bookKey, async () => {
-      try {
-        throwIfAborted(signal);
+    return this.locks.withKey(
+      LockKeys.book(bookKey),
+      async (held) => {
+        try {
+          throwIfAborted(signal);
 
-        const { plan, ctx, diagnostics } = await this.plan(
-          enrichedCtx,
-          degradedScanCache, // Pass it down to the planner
-          { signal },
-        );
+          const { plan, ctx, diagnostics } = await this.plan(
+            enrichedCtx,
+            degradedScanCache, // Pass it down to the planner
+            { signal },
+          );
 
-        // Log all diagnostics from the planning phase
-        diagnostics.forEach((d) => {
-          if (d.severity === "error") this.log.error(d.message);
-          else if (d.severity === "warn") this.log.warn(d.message);
-          else this.log.info(d.message);
-        });
-
-        // --- Perform index cleanup as a shell side-effect ---
-        if (ctx.indexCleanupPaths?.length) {
-          await this._cleanupStaleIndexEntries(ctx.indexCleanupPaths, signal);
-        }
-
-        throwIfAborted(signal);
-
-        let effectivePlan = plan;
-
-        if (effectivePlan.kind === "AWAIT_STALE_LOCATION_CONFIRM") {
-          // Check internal apply-to-all cache first
-          if (this.staleLocationCache?.applyToAll && this.staleLocationCache?.choice) {
-            if (this.staleLocationCache.choice === "merge-stale") {
-              effectivePlan = { kind: "MERGE", match: effectivePlan.match };
-            } else if (this.staleLocationCache.choice === "create-new") {
-              effectivePlan = { kind: "CREATE" };
-            } else {
-              effectivePlan = { kind: "SKIP", reason: "USER_DECISION" };
-            }
-          } else {
-            const staleResult = await this.interactionService.confirmStaleLocation(
-              {
-                title: "Existing Note Found in Different Folder",
-                message: `A note for "${effectivePlan.match.luaMetadata.docProps.title}" exists at "${effectivePlan.match.file.path}", outside your current highlights folder. Merge into the existing note?`,
-              },
-              signal,
-            );
-
-            if (staleResult.choice === "merge-stale") {
-              effectivePlan = { kind: "MERGE", match: effectivePlan.match };
-            } else if (staleResult.choice === "create-new") {
-              effectivePlan = { kind: "CREATE" };
-            } else {
-              effectivePlan = { kind: "SKIP", reason: "USER_DECISION" };
-            }
-
-            // Cache the result if apply-to-all was selected
-            if (staleResult.applyToAll) {
-              this.staleLocationCache = {
-                choice: staleResult.choice,
-                applyToAll: true,
-              };
-            }
-          }
-        }
-
-        if (effectivePlan.kind === "AWAIT_USER_CHOICE") {
-          const userConfirmed = await this.interactionService.confirm({
-            title: "Duplicate Scan Incomplete",
-            message: `The duplicate scan for "${effectivePlan.title}" did not complete. A potential match was found at: ${effectivePlan.existingPath ?? "—"}. Create a new note anyway?`,
-            ctaText: "Proceed",
+          // Log all diagnostics from the planning phase
+          diagnostics.forEach((d) => {
+            if (d.severity === "error") this.log.error(d.message);
+            else if (d.severity === "warn") this.log.warn(d.message);
+            else this.log.info(d.message);
           });
 
-          effectivePlan = userConfirmed
-            ? { kind: "CREATE", withTimeoutWarning: true }
-            : { kind: "SKIP", reason: "USER_DECISION" };
-        }
+          // --- Perform index cleanup as a shell side-effect ---
+          if (ctx.indexCleanupPaths?.length) {
+            await this._cleanupStaleIndexEntries(ctx.indexCleanupPaths, signal);
+          }
 
-        throwIfAborted(signal);
+          throwIfAborted(signal);
 
-        const execResult = await this.execute(effectivePlan, ctx, { signal });
+          let effectivePlan = plan;
 
-        if (
-          execResult.status === "created" ||
-          execResult.status === "merged" ||
-          execResult.status === "automerged"
-        ) {
-          await this.recordOutcome(ctx, execResult);
-        } else if (ctx.stats) {
-          await this.localIndexService.recordImportFailure(
-            ctx.metadataPath,
-            "Skipped or failed during execution",
-          );
-        }
+          if (effectivePlan.kind === "AWAIT_STALE_LOCATION_CONFIRM") {
+            const stalePlan = effectivePlan;
+            // `ui:` (20) under `book:` (10) is the one blessed R8 exception:
+            // the prompt must happen inside the per-book section, and the
+            // apply-to-all decision is read and written under the same key.
+            effectivePlan = await this.locks.withKey(
+              LockKeys.ui(),
+              async () => {
+                if (this.staleLocationCache?.applyToAll && this.staleLocationCache.choice) {
+                  return planFromStaleChoice(this.staleLocationCache.choice, stalePlan.match);
+                }
 
-        return execResult;
-      } catch (err) {
-        if (isAbortError(err)) {
-          this.log.info(`Import for ${initialCtx.metadataPath} cancelled.`);
+                const staleResult = await this.interactionService.confirmStaleLocation(
+                  {
+                    title: "Existing Note Found in Different Folder",
+                    message: `A note for "${stalePlan.match.luaMetadata.docProps.title}" exists at "${stalePlan.match.file.path}", outside your current highlights folder. Merge into the existing note?`,
+                  },
+                  signal,
+                );
+
+                if (staleResult.applyToAll) {
+                  this.staleLocationCache = {
+                    choice: staleResult.choice,
+                    applyToAll: true,
+                  };
+                }
+
+                return planFromStaleChoice(staleResult.choice, stalePlan.match);
+              },
+              held,
+            );
+          }
+
+          if (effectivePlan.kind === "AWAIT_USER_CHOICE") {
+            const { title, existingPath } = effectivePlan;
+            const userConfirmed = await this.locks.withKey(
+              LockKeys.ui(),
+              () =>
+                this.interactionService.confirm({
+                  title: "Duplicate Scan Incomplete",
+                  message: `The duplicate scan for "${title}" did not complete. A potential match was found at: ${existingPath ?? "—"}. Create a new note anyway?`,
+                  ctaText: "Proceed",
+                }),
+              held,
+            );
+
+            effectivePlan = userConfirmed
+              ? { kind: "CREATE", withTimeoutWarning: true }
+              : { kind: "SKIP", reason: "USER_DECISION" };
+          }
+
+          throwIfAborted(signal);
+
+          const execResult = await this.execute(effectivePlan, ctx, { signal, held });
+
+          if (
+            execResult.status === "created" ||
+            execResult.status === "merged" ||
+            execResult.status === "automerged"
+          ) {
+            await this.recordOutcome(ctx, execResult);
+          } else if (ctx.stats) {
+            await this.localIndexService.recordImportFailure(
+              ctx.metadataPath,
+              "Skipped or failed during execution",
+            );
+          }
+
+          return execResult;
+        } catch (err) {
+          if (isAbortError(err)) {
+            this.log.info(`Import for ${initialCtx.metadataPath} cancelled.`);
+            return { status: "skipped", file: null, warnings: [] };
+          }
+
+          this.log.error(`Critical failure in import pipeline for ${initialCtx.metadataPath}`, err);
+          await this.localIndexService.recordImportFailure(initialCtx.metadataPath, err);
+
           return { status: "skipped", file: null, warnings: [] };
         }
-
-        this.log.error(`Critical failure in import pipeline for ${initialCtx.metadataPath}`, err);
-        await this.localIndexService.recordImportFailure(initialCtx.metadataPath, err);
-
-        return { status: "skipped", file: null, warnings: [] };
-      }
-    });
+      },
+      EMPTY_HELD,
+    );
   }
+}
+
+function planFromStaleChoice(choice: StaleLocationDecision, match: DuplicateMatch): ImportPlan {
+  if (choice === "merge-stale") return { kind: "MERGE", match };
+  if (choice === "create-new") return { kind: "CREATE" };
+  return { kind: "SKIP", reason: "USER_DECISION" };
 }

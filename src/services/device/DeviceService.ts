@@ -144,9 +144,13 @@ export class DeviceService implements SettingsObserver, Disposable {
 
   // SettingsObserver
   onSettingsChanged(newSettings: KoreaderHighlightImporterSettings): void {
+    const normalizePath = (value: string | undefined) =>
+      Pathing.normalizeSystemPath(value?.trim() ?? "");
     if (
-      newSettings.koreaderScanPath !== this.settings.koreaderScanPath ||
-      newSettings.statsDbPathOverride !== this.settings.statsDbPathOverride
+      normalizePath(newSettings.koreaderScanPath) !==
+        normalizePath(this.settings.koreaderScanPath) ||
+      normalizePath(newSettings.statsDbPathOverride) !==
+        normalizePath(this.settings.statsDbPathOverride)
     ) {
       this.log.info("Environment settings changed, resetting caches and DB connection.");
       this.cacheManager.clear("device.*");

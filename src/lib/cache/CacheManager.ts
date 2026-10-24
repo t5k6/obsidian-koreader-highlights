@@ -40,11 +40,6 @@ export class CacheManager implements Disposable {
     return cache;
   }
 
-  /** Alias for register() to emphasize adopting third-party caches. */
-  public adopt<T extends Cache<any, any>>(name: string, cache: T): T {
-    return this.register(name, cache);
-  }
-
   /** Retrieves a registered cache by name. */
   public get<T extends Cache<any, any>>(name: string): T {
     const c = this.registry.get(name) as T | undefined;

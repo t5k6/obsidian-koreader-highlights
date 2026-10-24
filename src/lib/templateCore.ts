@@ -14,6 +14,7 @@ import type {
   RenderContext,
   TemplateData,
 } from "src/types";
+import { TEMPLATE_VARIABLE_KEYS } from "src/types";
 import type { IterableCache } from "./cache";
 import { createKohlMarkers } from "./kohlMarkers";
 
@@ -106,6 +107,50 @@ export interface TemplateValidationResult {
   suggestions: string[];
 }
 
+/**
+ * Every variable the engine can populate, derived from `TemplateData` at
+ * compile time. Used to turn silent empty output into an actionable warning.
+ */
+const KNOWN_TEMPLATE_VARIABLES = new Set<string>(TEMPLATE_VARIABLE_KEYS);
+
+function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = Math.min(
+        previous[j] + 1,
+        current[j - 1] + 1,
+        previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+    previous = current;
+  }
+  return previous[b.length];
+}
+
+/**
+ * Finds the most likely intended variable for a typo. Returns `undefined` when
+ * nothing is close enough, so we do not offer misleading suggestions.
+ */
+function suggestTemplateVariable(name: string): string | undefined {
+  const lower = name.toLowerCase();
+  const caseOnly = TEMPLATE_VARIABLE_KEYS.find((key) => key.toLowerCase() === lower);
+  if (caseOnly) return caseOnly;
+  if (lower.length < 3) return undefined;
+
+  let best: string | undefined;
+  let bestDistance = 3; // Only suggest edits within 2 characters.
+  for (const key of TEMPLATE_VARIABLE_KEYS) {
+    const distance = editDistance(lower, key.toLowerCase());
+    if (distance < bestDistance) {
+      best = key;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
 export function validateTemplate(template: string): TemplateValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -121,6 +166,23 @@ export function validateTemplate(template: string): TemplateValidationResult {
   if (!vars.has("pageno")) {
     errors.push("Missing required variable: {{pageno}}");
     suggestions.push("Add {{pageno}} to show page numbers");
+  }
+
+  // Unknown variables are warnings, never errors: `TemplateInvalid` aborts the
+  // import, and older custom templates may contain harmless leftovers.
+  for (const name of [...vars].sort()) {
+    if (KNOWN_TEMPLATE_VARIABLES.has(name)) continue;
+    const suggestion = suggestTemplateVariable(name);
+    warnings.push(
+      suggestion
+        ? `Unknown variable '{{${name}}}' will render as empty. Did you mean '{{${suggestion}}}'?`
+        : `Unknown variable '{{${name}}}' will render as empty.`,
+    );
+    suggestions.push(
+      suggestion
+        ? `Replace '{{${name}}}' with '{{${suggestion}}}'.`
+        : `Check the spelling of '{{${name}}}' against the template variable reference.`,
+    );
   }
 
   const usedFilters = extractFilters(tokens);

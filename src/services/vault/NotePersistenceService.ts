@@ -1,19 +1,19 @@
 import type { App, TFile } from "obsidian";
-import { KeyedQueue } from "src/lib/concurrency";
+import { type HeldLocks, LockKeys, type LockManager } from "src/lib/concurrency";
 import type { Result } from "src/lib/core/result";
 import { generateUid as genUid } from "src/lib/core/uidRules";
 import type { AppFailure, AppResult } from "src/lib/errors/types";
 import type { NoteEditorService } from "src/services/parsing/NoteEditorService";
-import type { NoteUpdater } from "../../types";
 import type { FileSystemService } from "../FileSystemService";
 import type { LoggingService } from "../LoggingService";
 import { type BackupInfo, BackupStore } from "./persistence/BackupStore";
 import { IdentityStore } from "./persistence/IdentityStore";
-import { NoteWriter, type PersistenceResult } from "./persistence/NoteWriter";
+import { NoteWriter, type PersistenceResult, type UpdateParams } from "./persistence/NoteWriter";
 import { SnapshotStore } from "./persistence/SnapshotStore";
 import type { VaultBookScanner } from "./VaultBookScanner";
 
 export type { BackupInfo } from "./persistence/BackupStore";
+export type { UpdateParams } from "./persistence/NoteWriter";
 
 /**
  * Facade over the persistence sub-stores. It owns composition and exposes the
@@ -25,11 +25,10 @@ export type { BackupInfo } from "./persistence/BackupStore";
  *   `SnapshotStore` → (none), `IdentityStore` → `SnapshotStore`,
  *   `BackupStore` → `IdentityStore` + `SnapshotStore`, `NoteWriter` → all
  *   three, and the facade constructs them in that order.
- * - A SINGLE shared `KeyedQueue` must be injected into every store. The
- *   `file:` and `snapshot:` lock keys must serialize across stores; if each
- *   store gets its own queue (e.g. via naive DI auto-wiring), the cross-store
- *   serialization silently breaks and races return. Register one shared
- *   `KeyedQueue` instance when migrating to DI.
+ * - A SINGLE shared `LockManager` must be injected into every store. The
+ *   `note:` and `snapshot:` keys must serialize across stores; if each store
+ *   gets its own manager (e.g. via naive DI auto-wiring), the cross-store
+ *   serialization silently breaks and races return.
  */
 export class NotePersistenceService {
   private readonly identity: IdentityStore;
@@ -42,29 +41,42 @@ export class NotePersistenceService {
     noteEditorService: NoteEditorService,
     fs: FileSystemService,
     loggingService: LoggingService,
+    private readonly locks: LockManager,
     vaultScanner: VaultBookScanner,
   ) {
-    // One shared queue: `file:` and `snapshot:` lock keys must serialize
-    // across all stores to preserve the per-resource concurrency guarantees.
-    const queue = new KeyedQueue();
-    this.snapshots = new SnapshotStore(fs, loggingService, queue, vaultScanner);
+    // One shared manager: `note:` and `snapshot:` keys must serialize across
+    // all stores to preserve the per-resource concurrency guarantees.
+    this.snapshots = new SnapshotStore(fs, loggingService, locks, vaultScanner);
     this.identity = new IdentityStore(
       app,
       noteEditorService,
       loggingService,
-      queue,
+      locks,
       this.snapshots,
       () => this.generateUid(),
     );
-    this.backups = new BackupStore(fs, loggingService, queue, this.identity, this.snapshots);
+    this.backups = new BackupStore(fs, loggingService, locks, this.identity, this.snapshots);
     this.writer = new NoteWriter(
       noteEditorService,
       fs,
-      queue,
+      locks,
       this.identity,
       this.snapshots,
       this.backups,
     );
+  }
+
+  /**
+   * Runs `task` while holding `note:<file.path>`. This is the primitive
+   * `MergeHandler` uses to compose identity + atomic update into one critical
+   * section.
+   */
+  public withNoteLock<T>(
+    file: TFile,
+    task: (held: HeldLocks) => Promise<T>,
+    parent: HeldLocks,
+  ): Promise<T> {
+    return this.locks.withKey(LockKeys.note(file.path), task, parent);
   }
 
   public generateUid(): string {
@@ -77,6 +89,14 @@ export class NotePersistenceService {
 
   public ensureId(file: TFile): Promise<Result<string, AppFailure>> {
     return this.identity.ensureId(file);
+  }
+
+  /**
+   * The body of {@link ensureId}, for callers that already hold
+   * `note:<file.path>`.
+   */
+  public ensureIdLocked(held: HeldLocks, file: TFile): Promise<Result<string, AppFailure>> {
+    return this.identity.ensureIdLocked(held, file);
   }
 
   public assignNewId(
@@ -106,6 +126,15 @@ export class NotePersistenceService {
     return this.backups.createBackup(targetFile, opts);
   }
 
+  /** The body of {@link createBackup}, for callers that hold `note:<path>`. */
+  public createBackupLocked(
+    held: HeldLocks,
+    targetFile: TFile,
+    opts?: { skipIfDuplicate?: boolean; uid?: string },
+  ): Promise<Result<boolean, AppFailure>> {
+    return this.backups.createBackupLocked(held, targetFile, opts);
+  }
+
   public cleanupOldBackups(
     retentionDays: number,
     maxBackupsPerNote: number,
@@ -117,22 +146,34 @@ export class NotePersistenceService {
     return this.snapshots.migrateSingleLegacySnapshot(file, uid);
   }
 
-  public createNoteAtomically(params: {
-    folderPath: string;
-    baseStem: string;
-    content: string;
-    signal?: AbortSignal;
-  }): Promise<AppResult<PersistenceResult>> {
-    return this.writer.createNoteAtomically(params);
+  public createNoteAtomically(
+    params: {
+      folderPath: string;
+      baseStem: string;
+      content: string;
+      signal?: AbortSignal;
+    },
+    parent: HeldLocks,
+  ): Promise<AppResult<PersistenceResult>> {
+    return this.writer.createNoteAtomically(params, parent);
   }
 
-  public updateNoteAtomically(params: {
-    file: TFile;
-    updater: NoteUpdater;
-    uid?: string;
-    signal?: AbortSignal;
-  }): Promise<AppResult<PersistenceResult>> {
-    return this.writer.updateNoteAtomically(params);
+  public updateNoteAtomically(
+    params: UpdateParams,
+    parent: HeldLocks,
+  ): Promise<AppResult<PersistenceResult>> {
+    return this.writer.updateNoteAtomically(params, parent);
+  }
+
+  /**
+   * The body of {@link updateNoteAtomically}, for callers that already hold
+   * `note:<params.file.path>`.
+   */
+  public updateNoteAtomicallyLocked(
+    held: HeldLocks,
+    params: UpdateParams,
+  ): Promise<AppResult<PersistenceResult>> {
+    return this.writer.updateNoteAtomicallyLocked(held, params);
   }
 
   public collectOrphanedSnapshots(highlightsFolder: string): Promise<{

@@ -168,6 +168,18 @@ function avoidReservedNames(s: string): string {
 // ================================================================
 
 /**
+ * Returns true when a path is absolute in a platform-agnostic way.
+ * Vault-relative paths (including Obsidian's normalized forward-slash paths)
+ * return false; POSIX roots, Windows drive letters, and UNC prefixes return true.
+ */
+export function isAbsolutePath(p: string | null | undefined): boolean {
+  if (!p) return false;
+  return (
+    p.startsWith("/") || /^[A-Za-z]:[/\\]/.test(p) || p.startsWith("\\\\") || p.startsWith("//")
+  );
+}
+
+/**
  * Converts a string to a filesystem-safe format by removing illegal characters,
  * normalizing whitespace, and optionally applying transformations like lowercasing.
  * This is a pure function with no caching.
@@ -636,6 +648,7 @@ export const Pathing = {
   parseScanCacheKey,
   isVaultPath,
   isSystemPath,
+  isAbsolutePath,
   vaultPathToString,
   systemPathToString,
 };

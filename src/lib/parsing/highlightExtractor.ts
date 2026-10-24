@@ -28,6 +28,50 @@ type Marker = {
   json: string;
 };
 
+/** An italic-only line, as emitted by the default template's `_Page N • date_`. */
+const ITALIC_SCAFFOLD_RE = /^_[^_].*_$/;
+
+/**
+ * Removes template scaffolding from a rendered segment: horizontal rules,
+ * italic-only metadata lines (the default template's `_Page N • date_`), and a
+ * leading chapter heading that precedes such a metadata line.
+ * User text is markdown-escaped by the renderer, so its underscores/heading
+ * markers are not mistaken for template lines.
+ */
+function stripRenderedScaffolding(block: string): string {
+  const lines = block.split(/\r?\n/);
+  // The default template ends every rendered block with a horizontal rule.
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1];
+    if (last === undefined) break;
+    const trimmed = last.trim();
+    if (trimmed !== "" && !/^-{3,}$/.test(trimmed)) break;
+    lines.pop();
+  }
+
+  // Decide on the chapter heading BEFORE italic metadata lines are filtered
+  // out, otherwise the heading is indistinguishable from a user line.
+  const firstContentIdx = lines.findIndex((line) => line.trim() !== "");
+  let nextIdx = firstContentIdx + 1;
+  while (nextIdx < lines.length && (lines[nextIdx] ?? "").trim() === "") nextIdx++;
+  const firstLine = lines[firstContentIdx]?.trim() ?? "";
+  const nextLine = lines[nextIdx]?.trim() ?? "";
+  if (firstContentIdx >= 0 && /^#{1,6}\s+/.test(firstLine) && ITALIC_SCAFFOLD_RE.test(nextLine)) {
+    lines.splice(firstContentIdx, 1);
+  }
+
+  const kept = lines.filter((line) => {
+    const trimmed = line.trim();
+    if (trimmed === "") return true;
+    return !ITALIC_SCAFFOLD_RE.test(trimmed);
+  });
+
+  while (kept.length > 0 && kept[0].trim() === "") kept.shift();
+  while (kept.length > 0 && kept[kept.length - 1].trim() === "") kept.pop();
+
+  return kept.join("\n").trim();
+}
+
 /**
  * Splits a highlight block into text and note components.
  * Notes are identified by lines starting with ">" (markdown quotes).
@@ -42,9 +86,16 @@ function splitTextAndNote(block: string): { text: string; note?: string } {
   const note = lines
     .slice(noteIndex)
     .map((l) => l.replace(/^\s*>?\s*/, ""))
+    .filter((l) => {
+      const trimmed = l.trim();
+      // Callout headers and the merged-note separator are template scaffolding,
+      // not user-written note text. Blank lines are kept: they are paragraph
+      // breaks inside the note.
+      return trimmed !== "---" && !/^\[![^\]]+\]$/.test(trimmed);
+    })
     .join("\n")
     .trim();
-  return { text, note };
+  return { text, note: note || undefined };
 }
 
 /**
@@ -99,34 +150,89 @@ export function extractHighlightsWithStyle(
   const annotations: Annotation[] = [];
   let skippedCount = 0;
 
-  for (let i = 0; i < styleMarkers.length; i++) {
-    const m = styleMarkers[i];
-    const meta = safeParse<KohlMetadata & Record<string, any>>(m.json) as any;
-    if (!meta || !meta.id) {
-      skippedCount++;
-      continue;
+  // A rendered group writes all of its markers adjacently (only whitespace
+  // between them) and then one rendered block. Legacy notes write each marker
+  // immediately before its own text. Walk both layouts explicitly.
+  for (let i = 0; i < styleMarkers.length; ) {
+    let groupEnd = i;
+    while (groupEnd + 1 < styleMarkers.length) {
+      const gap = content.slice(styleMarkers[groupEnd].end, styleMarkers[groupEnd + 1].index);
+      if (gap.trim() !== "") break;
+      groupEnd++;
     }
 
-    const startPos = m.end;
-    const endPos = i + 1 < styleMarkers.length ? styleMarkers[i + 1].index : content.length;
+    const blockEnd =
+      groupEnd + 1 < styleMarkers.length ? styleMarkers[groupEnd + 1].index : content.length;
+    const renderedBlock = content.slice(styleMarkers[groupEnd].end, blockEnd).trim();
 
-    let visibleText = content.slice(startPos, endPos).trim();
-    if (usedStyle === "html") {
-      visibleText = stripHtml(visibleText);
+    const runMetas: Array<{ meta: KohlMetadata & Record<string, any> }> = [];
+    for (let k = i; k <= groupEnd; k++) {
+      const meta = safeParse<KohlMetadata & Record<string, any>>(styleMarkers[k].json) as any;
+      if (!meta || !meta.id) {
+        skippedCount++;
+        continue;
+      }
+      runMetas.push({ meta });
     }
-    const { text, note } = splitTextAndNote(visibleText);
 
-    annotations.push({
-      id: meta.id,
-      pageno: meta.p,
-      pos0: meta.pos0,
-      pos1: meta.pos1,
-      datetime: meta.t,
-      text,
-      note,
-      color: meta.c,
-      drawer: meta.d,
-    });
+    const isGroupedRun = groupEnd > i && runMetas.length > 1;
+    // Group blocks are normalized across styles: templates may use HTML tags
+    // (including <mark>) even when markers are markdown comments. Scaffolding
+    // is stripped here too, so text comparisons are not made against chapter
+    // headings or page metadata.
+    let groupText = "";
+    let groupNote: string | undefined;
+    if (isGroupedRun) {
+      const split = splitTextAndNote(stripHtml(renderedBlock));
+      groupText = stripRenderedScaffolding(split.text);
+      groupNote = split.note;
+    }
+
+    for (const { meta } of runMetas) {
+      if (isGroupedRun) {
+        annotations.push({
+          id: meta.id,
+          pageno: meta.p,
+          pos0: meta.pos0,
+          pos1: meta.pos1,
+          datetime: meta.t,
+          // Individual texts cannot be reconstructed from a merged group block;
+          // `group` carries the block for duplicate analysis.
+          text: "",
+          note: undefined,
+          color: meta.c,
+          drawer: meta.d,
+          group: {
+            text: groupText,
+            note: groupNote,
+            size: runMetas.length,
+          },
+        });
+        continue;
+      }
+
+      let visibleText = renderedBlock;
+      if (usedStyle === "html") {
+        visibleText = stripHtml(visibleText);
+      }
+      const split = splitTextAndNote(visibleText);
+      const text = stripRenderedScaffolding(split.text);
+      const note = split.note;
+
+      annotations.push({
+        id: meta.id,
+        pageno: meta.p,
+        pos0: meta.pos0,
+        pos1: meta.pos1,
+        datetime: meta.t,
+        text,
+        note,
+        color: meta.c,
+        drawer: meta.d,
+      });
+    }
+
+    i = groupEnd + 1;
   }
 
   return { annotations, usedStyle, hasMixedStyles, skippedCount };

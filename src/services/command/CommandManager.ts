@@ -4,6 +4,7 @@ import { isAbortError, runPool } from "src/lib/concurrency";
 import { err, isErr, ok } from "src/lib/core/result";
 import { type AppFailure, type AppResult, formatAppFailure } from "src/lib/errors/types";
 import { convertKohlMarkers } from "src/lib/kohlMarkers";
+import { canonicalFieldKey } from "src/lib/metadata/fieldMapping";
 import { hasAnnotations, parse as parseMetadata } from "src/lib/parsing/luaParser";
 import { Pathing } from "src/lib/pathing";
 import type KoreaderImporterPlugin from "src/main";
@@ -26,6 +27,18 @@ type ConversionSummary = {
   scanned: number;
   changed: number;
 };
+
+/**
+ * Read the reading status through the canonical-field boundary, so notes
+ * written with the friendly "Status" key are found as well as legacy
+ * canonical "readingStatus" notes.
+ */
+function readReadingStatus(frontmatter: Record<string, unknown>): unknown {
+  for (const [key, value] of Object.entries(frontmatter)) {
+    if (canonicalFieldKey(key) === "readingStatus") return value;
+  }
+  return undefined;
+}
 
 export class CommandManager {
   private readonly log;
@@ -801,7 +814,8 @@ export class CommandManager {
     const completedFiles: TFile[] = [];
     for (const file of files) {
       const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
-      if (frontmatter && frontmatter["readingStatus"] === "completed") {
+      const status = frontmatter ? readReadingStatus(frontmatter) : undefined;
+      if (typeof status === "string" && status.trim().toLowerCase() === "completed") {
         completedFiles.push(file);
       }
     }
@@ -838,7 +852,7 @@ export class CommandManager {
           tick.setStatus(`Processing ${completedFiles.length} completed books...`);
           tick.setTotal(completedFiles.length);
 
-          await runPool(
+          const results = runPool(
             completedFiles,
             async (file: TFile) => {
               tick.setStatus(`Cleaning: ${file.name}`);
@@ -852,6 +866,10 @@ export class CommandManager {
             },
             { concurrency: 4, signal },
           );
+          // runPool is a streaming generator: it does no work unless consumed.
+          for await (const _result of results) {
+            // Worker already logs individual failures.
+          }
         },
         {
           title: "Cleaning up completed books",
@@ -860,6 +878,8 @@ export class CommandManager {
         },
       );
     } catch (error) {
+      // Cancellation is expected user behaviour, not a failure.
+      if (isAbortError(error)) throw error;
       // Handle any unexpected errors from withProgress
       this.log.error("Error during batch cleanup", error);
       return err({
@@ -905,7 +925,7 @@ export class CommandManager {
         tick.setTotal(files.length);
         const targetStyle = this.plugin.settings.commentStyle;
 
-        await runPool(
+        const results = runPool(
           files,
           // Provide explicit type for the worker parameter
           async (file: TFile) => {
@@ -920,6 +940,10 @@ export class CommandManager {
           },
           { concurrency: 4, signal },
         );
+        // runPool is a streaming generator: it does no work unless consumed.
+        for await (const _result of results) {
+          // Worker already logs individual failures.
+        }
       },
       {
         title: "Converting comment style",
@@ -964,6 +988,8 @@ export class CommandManager {
 
       return ok(editResult.value.changed);
     } catch (e) {
+      // Cancellation is not a conversion failure: let the pool/caller see it.
+      if (isAbortError(e)) throw e;
       this.log.warn(`Unexpected error during conversion of ${file.path}`, e);
       return err({ kind: "WriteFailed", path: file.path, cause: e });
     }

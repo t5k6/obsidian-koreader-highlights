@@ -22,3 +22,10 @@ snapshots
 
 # OS
 .DS_Store
+
+# Local scratch, backups and tooling state
+backup/
+temp/
+.qwen/
+.windsurf/
+obsidian-koreader-highlights.wiki/

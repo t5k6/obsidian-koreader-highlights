@@ -1,5 +1,7 @@
 function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return !!v && typeof v === "object" && !Array.isArray(v);
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 }
 
 /**
@@ -17,6 +19,9 @@ export function deepMerge<T extends Record<string, any>>(base: T, next: Partial<
     const baseValue = (base as Record<string, unknown>)[key];
     if (isPlainObject(value) && isPlainObject(baseValue)) {
       out[key] = deepMerge(baseValue as Record<string, unknown>, value);
+    } else if (Array.isArray(value)) {
+      // Replace, but copy: the caller must not share the input array.
+      out[key] = [...value];
     } else {
       out[key] = value;
     }

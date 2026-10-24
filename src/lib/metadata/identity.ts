@@ -20,7 +20,10 @@ function normalizeAuthors(authors: BookKeyInput["authors"]): string[] {
  * Known strong identifier schemes that are stable across exports/devices.
  * These can safely be used as primary keys when present.
  */
-const STRONG_ID_SCHEMES = new Set(["uuid", "calibre", "isbn", "mobi-asin", "amazon"]);
+const STRONG_ID_SCHEMES = new Set(["uuid", "calibre", "isbn", "asin", "mobi-asin", "amazon"]);
+
+/** KOReader emits the same Amazon identifier under three scheme names. */
+const ASIN_ID_SCHEMES = new Set(["asin", "amazon", "mobi-asin"]);
 
 /**
  * Known weak / source-specific identifier schemes.
@@ -134,6 +137,118 @@ export function getStrongIdentifiers(input: unknown): ParsedIdentifier[] {
     : (identifiers as string | null | undefined);
 
   return parseIdentifiers(raw).filter((id) => id.strength === "strong" && !!id.value);
+}
+
+/**
+ * Normalized strong identifier, ready for index storage and lookup.
+ */
+export interface NormalizedIdentifier {
+  scheme: string;
+  value: string;
+}
+
+/** ISBN-10 → ISBN-13 (978 prefix + recomputed EAN check digit). */
+function isbn10to13(isbn10: string): string | null {
+  if (!/^\d{9}[\dX]$/.test(isbn10)) return null;
+  // Only convert check-digit-valid ISBN-10s: a malformed value must not
+  // fabricate a plausible-looking ISBN-13 (mod-11 weighted checksum).
+  let checksum = 0;
+  for (let i = 0; i < 10; i++) {
+    const d = isbn10[i] === "X" ? 10 : Number(isbn10[i]);
+    checksum += d * (10 - i);
+  }
+  if (checksum % 11 !== 0) return null;
+  const core = `978${isbn10.slice(0, 9)}`;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    sum += Number(core[i]) * (i % 2 === 0 ? 1 : 3);
+  }
+  const check = (10 - (sum % 10)) % 10;
+  return `${core}${check}`;
+}
+
+/**
+ * Validity gate for normalized ISBN values: Bookland-prefixed (978/979)
+ * EAN-13 with a valid mod-10 checksum, or ISBN-10 with a valid mod-11
+ * checksum. The prefix requirement subsumes all-zero placeholders;
+ * checksum failures are typically typos. Neither is a trustworthy identity.
+ */
+function isValidIsbn(value: string): boolean {
+  if (/^97[89]\d{10}$/.test(value)) {
+    let sum = 0;
+    for (let i = 0; i < 13; i++) {
+      sum += Number(value[i]) * (i % 2 === 0 ? 1 : 3);
+    }
+    return sum % 10 === 0;
+  }
+  if (/^\d{9}[\dX]$/.test(value)) {
+    let sum = 0;
+    for (let i = 0; i < 10; i++) {
+      sum += (value[i] === "X" ? 10 : Number(value[i])) * (10 - i);
+    }
+    return sum % 11 === 0;
+  }
+  return false;
+}
+
+/**
+ * Canonicalize an identifier value for cross-device / cross-export matching.
+ *
+ * String canonicalization ONLY — this does not enforce checksum/prefix
+ * validity. Callers that need the strong-identity policy must use
+ * `getNormalizedStrongIdentifiers()`, which rejects invalid ISBNs.
+ *
+ * - isbn: strip hyphens/spaces, uppercase; a check-digit-valid ISBN-10 is
+ *   converted to ISBN-13 so both forms of the same book resolve to one identity.
+ * - uuid: strip any `urn:uuid:` prefix, lowercase, hyphens stripped.
+ * - asin / mobi-asin / amazon: uppercase.
+ * - other schemes: trimmed, lowercased.
+ */
+export function normalizeIdentifierValue(scheme: string, value: string): string {
+  const trimmed = value.trim();
+  switch (scheme.toLowerCase()) {
+    case "isbn": {
+      const cleaned = trimmed.replace(/[\s-]/g, "").toUpperCase();
+      return isbn10to13(cleaned) ?? cleaned;
+    }
+    case "uuid":
+      return trimmed
+        .replace(/^(?:urn:)?uuid:/i, "")
+        .replace(/[\s-]/g, "")
+        .toLowerCase();
+    case "asin":
+    case "mobi-asin":
+    case "amazon":
+      return trimmed.replace(/\s+/g, "").toUpperCase();
+    default:
+      return trimmed.toLowerCase();
+  }
+}
+
+/**
+ * Strong identifiers from a doc_props-like object, normalized and deduped.
+ * This is the form persisted in the index and used for duplicate lookup
+ * (plan A7: strong-identifier matching).
+ */
+export function getNormalizedStrongIdentifiers(input: unknown): NormalizedIdentifier[] {
+  const seen = new Set<string>();
+  const out: NormalizedIdentifier[] = [];
+  for (const id of getStrongIdentifiers(input)) {
+    if (!id.scheme) continue;
+    // Canonicalize ASIN / AMAZON / MOBI-ASIN to one scheme so the same value
+    // is stored and looked up once, not twice under alias schemes.
+    const scheme = ASIN_ID_SCHEMES.has(id.scheme) ? "asin" : id.scheme;
+    const value = normalizeIdentifierValue(scheme, id.value);
+    if (!value) continue;
+    // Symmetric ISBN policy: only checksum-valid ISBN-10/13 values are strong
+    // identities. Valid ISBN-10s arrive here already converted to ISBN-13.
+    if (scheme === "isbn" && !isValidIsbn(value)) continue;
+    const key = `${scheme}:${value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ scheme, value });
+  }
+  return out;
 }
 
 /**

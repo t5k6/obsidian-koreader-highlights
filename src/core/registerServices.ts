@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import { CacheManager } from "src/lib/cache/CacheManager";
+import { LockManager, type LockManagerOptions } from "src/lib/concurrency/LockManager";
 import type KoreaderImporterPlugin from "src/main";
 import { CommandManager } from "src/services/command/CommandManager";
 import { DeviceService } from "src/services/device/DeviceService";
@@ -38,7 +39,12 @@ import {
  * - Level 2: Business Logic (Persistence, Merging, Indexing).
  * - Level 3: Orchestration & UI (ImportService, Commands, StatusBar).
  */
-export function registerServices(container: DIContainer, plugin: KoreaderImporterPlugin, app: App) {
+export function registerServices(
+  container: DIContainer,
+  plugin: KoreaderImporterPlugin,
+  app: App,
+  lockOptions: LockManagerOptions = {},
+) {
   // --- Register Core Values ---
   container.registerValue(APP_TOKEN, app);
   container.registerValue(VAULT_TOKEN, app.vault);
@@ -49,7 +55,18 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
       new DuplicateHandlingModal(app, match, message, session),
   );
 
-  // --- Level 0: Foundational (No internal dependencies) ---
+  // --- Level 0: Foundational ---
+
+  // One manager per plugin: a single queue behind a single total order.
+  // Production builds compile the order/leaf assertions out, so the manager's
+  // stall detector (on by default there) is the only signal for a missed
+  // nested acquisition: route it through LoggingService into the debug log.
+  container.registerFactory(
+    LockManager,
+    (_container, loggingService) =>
+      new LockManager({ logger: loggingService.scoped("LockManager"), ...lockOptions }),
+    [LoggingService],
+  );
 
   // --- Level 0.5: Depends on LoggingService ---
   container.registerFactory(
@@ -57,10 +74,21 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
     (_container, loggingService) => new CacheManager(loggingService.scoped("CacheManager")),
     [LoggingService],
   );
-  container.register(NoteEditorService, [APP_TOKEN, LoggingService, FileSystemService]);
+  container.register(NoteEditorService, [
+    APP_TOKEN,
+    LoggingService,
+    FileSystemService,
+    LockManager,
+  ]);
 
   // --- Level 1: Depends on Level 0 or Tokens ---
-  container.register(FileSystemService, [VAULT_TOKEN, PLUGIN_TOKEN, CacheManager, LoggingService]);
+  container.register(FileSystemService, [
+    VAULT_TOKEN,
+    PLUGIN_TOKEN,
+    CacheManager,
+    LoggingService,
+    LockManager,
+  ]);
 
   // Unified DeviceService (environment + scanning + statistics)
   container.register(DeviceService, [
@@ -104,6 +132,7 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
     NoteEditorService,
     FileSystemService,
     LoggingService,
+    LockManager,
     VaultBookScanner,
   ]);
 
@@ -114,6 +143,7 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
     TemplateManager,
     NotePersistenceService,
     LoggingService,
+    LockManager,
   ]);
   // Index components
   container.register(IndexDatabase, [SqlJsManager, FileSystemService, LoggingService]);
@@ -163,6 +193,7 @@ export function registerServices(container: DIContainer, plugin: KoreaderImporte
     TemplateManager,
     MergeHandler,
     INTERACTION_SERVICE_TOKEN,
+    LockManager,
   ]);
 
   // --- Level 3: Depends on Level 2 ---

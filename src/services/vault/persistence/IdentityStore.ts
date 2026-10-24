@@ -1,5 +1,5 @@
 import type { App, TFile } from "obsidian";
-import type { KeyedQueue } from "src/lib/concurrency";
+import { EMPTY_HELD, type HeldLocks, LockKeys, type LockManager } from "src/lib/concurrency";
 import { isErr, ok, type Result } from "src/lib/core/result";
 import {
   extractUidFromFrontmatter,
@@ -23,15 +23,19 @@ export class IdentityStore {
     private readonly app: App,
     private readonly noteEditorService: NoteEditorService,
     loggingService: LoggingService,
-    private readonly queue: KeyedQueue,
+    private readonly locks: LockManager,
     private readonly snapshots: SnapshotStore,
     private readonly uidGenerator: () => string,
   ) {
     this.log = loggingService.scoped("IdentityStore");
   }
 
-  private withFileLock<T>(file: TFile, task: () => Promise<T>): Promise<T> {
-    return this.queue.run(`file:${file.path}`, task);
+  private withNoteLock<T>(
+    file: TFile,
+    task: (held: HeldLocks) => Promise<T>,
+    parent: HeldLocks,
+  ): Promise<T> {
+    return this.locks.withKey(LockKeys.note(file.path), task, parent);
   }
 
   public tryGetId(file: TFile): string | undefined {
@@ -40,26 +44,26 @@ export class IdentityStore {
   }
 
   public async ensureId(file: TFile): Promise<Result<string, AppFailure>> {
-    return this.withFileLock(file, () => this.ensureIdLocked(file));
+    return this.withNoteLock(file, (held) => this.ensureIdLocked(held, file), EMPTY_HELD);
   }
 
   /**
    * Reads and, if needed, assigns a UID while the caller already holds the
-   * file lock. Re-reading inside the lock closes the race where two concurrent
-   * callers could both observe "no UID" and assign different values to the
-   * same note.
+   * `note:` lock. Re-reading inside the lock closes the race where two
+   * concurrent callers could both observe "no UID" and assign different values
+   * to the same note.
    *
-   * NOTE: the caller MUST already hold the `file:` lock for `file.path` (e.g.
-   * via `withFileLock`). Calling `ensureId` from inside that same lock would
-   * re-enter the keyed queue and self-deadlock. Currently only `NoteWriter`
-   * uses this locked variant.
+   * NOTE: the caller MUST already hold `note:<file.path>`. Calling `ensureId`
+   * from inside that lock would re-enter the same key and deadlock (and throw
+   * in dev).
    */
-  public async ensureIdLocked(file: TFile): Promise<Result<string, AppFailure>> {
+  public async ensureIdLocked(held: HeldLocks, file: TFile): Promise<Result<string, AppFailure>> {
+    held.assertHolds(LockKeys.note(file.path), "IdentityStore.ensureIdLocked");
     const existingUid = this.tryGetId(file);
     if (validateUid(existingUid)) {
       return ok(existingUid);
     }
-    return this.assignNewIdUnlocked(file, existingUid);
+    return this.assignNewIdLocked(held, file, existingUid);
   }
 
   public async assignNewId(
@@ -67,66 +71,82 @@ export class IdentityStore {
     oldUid?: string,
     opts?: { targetUid?: string },
   ): Promise<Result<string, AppFailure>> {
-    return this.withFileLock(file, () => this.assignNewIdUnlocked(file, oldUid, opts));
+    return this.withNoteLock(
+      file,
+      (held) => this.assignNewIdLocked(held, file, oldUid, opts),
+      EMPTY_HELD,
+    );
   }
 
   /**
    * The UID-reassignment implementation. Assumes the caller already holds the
-   * file lock (via `assignNewId` or `ensureIdLocked`) so the read-check and
+   * `note:` lock (via `assignNewId` or `ensureIdLocked`) so the read-check and
    * the write are atomic with respect to the note.
+   *
+   * The snapshot migration takes both `snapshot:` keys in one `withKeys` call,
+   * deduped and rank-sorted, so `oldUid === newUid` is harmless.
    */
-  private async assignNewIdUnlocked(
+  public async assignNewIdLocked(
+    held: HeldLocks,
     file: TFile,
     oldUid?: string,
     opts?: { targetUid?: string },
   ): Promise<Result<string, AppFailure>> {
+    held.assertHolds(LockKeys.note(file.path), "IdentityStore.assignNewIdLocked");
     const newUid = opts?.targetUid ?? this.uidGenerator();
 
     if (!oldUid || oldUid === newUid) {
       // Pass through targetUid for idempotency
-      return this.updateFrontmatterUid(file, newUid);
+      return this.updateFrontmatterUidLocked(held, file, newUid);
     }
 
-    return this.queue.runAll([`snapshot:${oldUid}`, `snapshot:${newUid}`], async () => {
-      const status = await this.checkMigrationStatus(oldUid, newUid);
+    return this.locks.withKeys(
+      [LockKeys.snapshot(oldUid), LockKeys.snapshot(newUid)],
+      async (snapshotHeld) => {
+        const status = await this.checkMigrationStatus(oldUid, newUid);
 
-      if (status.oldExists && !status.newExists) {
-        const read = await this.snapshots.read(oldUid);
-        if (isErr(read)) return read;
-
-        const write = await this.snapshots.write(newUid, read.value);
-        if (isErr(write)) return write;
-      } else if (!status.oldExists) {
-        this.log.warn(
-          `assignNewId: No snapshot for old UID ${oldUid}; proceeding without baseline.`,
-        );
-      }
-
-      const commit = await this.updateFrontmatterUid(file, newUid);
-
-      // If frontmatter update fails, roll back any newly-created snapshot.
-      if (isErr(commit)) {
         if (status.oldExists && !status.newExists) {
-          const rb = await this.snapshots.remove(newUid);
-          if (isErr(rb)) {
-            this.log.error(`CRITICAL: Rollback failed for ${newUid} after commit error.`, rb.error);
-          }
-        }
-        return commit;
-      }
+          const read = await this.snapshots.read(oldUid);
+          if (isErr(read)) return read;
 
-      if (status.oldExists) {
-        const rm = await this.snapshots.remove(oldUid);
-        if (isErr(rm)) {
+          const write = await this.snapshots.writeLocked(snapshotHeld, newUid, read.value);
+          if (isErr(write)) return write;
+        } else if (!status.oldExists) {
           this.log.warn(
-            `assignNewId: Succeeded, but failed to clean up old snapshot ${oldUid}.`,
-            rm.error,
+            `assignNewId: No snapshot for old UID ${oldUid}; proceeding without baseline.`,
           );
         }
-      }
 
-      return ok(newUid);
-    });
+        const commit = await this.updateFrontmatterUidLocked(snapshotHeld, file, newUid);
+
+        // If frontmatter update fails, roll back any newly-created snapshot.
+        if (isErr(commit)) {
+          if (status.oldExists && !status.newExists) {
+            const rb = await this.snapshots.removeLocked(snapshotHeld, newUid);
+            if (isErr(rb)) {
+              this.log.error(
+                `CRITICAL: Rollback failed for ${newUid} after commit error.`,
+                rb.error,
+              );
+            }
+          }
+          return commit;
+        }
+
+        if (status.oldExists) {
+          const rm = await this.snapshots.removeLocked(snapshotHeld, oldUid);
+          if (isErr(rm)) {
+            this.log.warn(
+              `assignNewId: Succeeded, but failed to clean up old snapshot ${oldUid}.`,
+              rm.error,
+            );
+          }
+        }
+
+        return ok(newUid);
+      },
+      held,
+    );
   }
 
   private async checkMigrationStatus(
@@ -140,11 +160,12 @@ export class IdentityStore {
     return { oldExists, newExists };
   }
 
-  private async updateFrontmatterUid(
+  private async updateFrontmatterUidLocked(
+    held: HeldLocks,
     file: TFile,
     newUid: string,
   ): Promise<Result<string, AppFailure>> {
-    const edit = await this.noteEditorService.editFrontmatter(file, (fm) => {
+    const edit = await this.noteEditorService.editFrontmatterLocked(held, file, (fm) => {
       const updated = updateUidFrontmatter((fm as Record<string, unknown>) ?? {}, newUid);
       Object.assign(fm, updated);
     });

@@ -132,9 +132,9 @@ function determineImportAction(
 
   const currentFolder = Pathing.toVaultPath(settings.highlightsFolder);
   const matchPath = data.match?.file.path ?? "";
-  const isDirectlyInRoot = !matchPath.includes("/");
-  const inHighlightsFolder =
-    currentFolder === "" ? isDirectlyInRoot : matchPath.startsWith(`${currentFolder}/`);
+  // Segment-aware containment (normalizes separators first). A non-empty folder
+  // requires a real path segment prefix; the vault root ("") contains every path.
+  const inHighlightsFolder = Pathing.isAncestor(currentFolder, matchPath);
 
   if (data.match && !inHighlightsFolder) {
     return {
